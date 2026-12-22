@@ -266,7 +266,6 @@ class PolytoeService:
         self._notifier = CommitNotifier()
         self._scheduler = Scheduler(self)
         self._games: dict[str, Game] = {}
-        self._persisted: dict[str, int] = {}
         self._closed = False
         # Injectable elapsed-time source for long-poll budgets (tests).
         self._monotonic: Callable[[], float] = time.monotonic
@@ -324,7 +323,6 @@ class PolytoeService:
         self._storage.close()
         self._lockfile.release()
         self._games.clear()
-        self._persisted.clear()
 
     def __enter__(self) -> Self:
         self.start()
@@ -366,10 +364,10 @@ class PolytoeService:
             name = _validate_name(name)
             label_map = _validate_labels(labels, letters)
             tokens = {letter: new_token() for letter in letters}
-            game = Game.create(uuid.uuid4(), parsed, self.clock.now())
-            game_id = str(game.game_id)
             try:
                 with self._storage.transaction():
+                    game = Game.create(uuid.uuid4(), parsed, self.clock.now())
+                    game_id = str(game.game_id)
                     # The games row precedes its events and seats (FKs).
                     self._storage.insert_game_row(game_id, name, game)
                     self._storage.insert_events(game_id, game.events_after(0))
@@ -383,7 +381,6 @@ class PolytoeService:
             except sqlite3.IntegrityError:
                 raise EngineError("game_busy", "an unfinished game already exists")
             self._games[game_id] = game
-            self._persisted[game_id] = game.last_event_id
             self._notifier.publish()
             return {
                 "game": game.summary(),
@@ -406,28 +403,26 @@ class PolytoeService:
     def pause(self, game_id: str | uuid.UUID) -> dict[str, Any]:
         """Admin pause of active play (no misses accrue).
 
-        Timeout-first: a due deadline settles (and commits) before the pause
-        decision, even when the pause itself is then rejected.
+        A due timeout settles before the pause decision and commits even
+        when the pause itself is then rejected.
         """
         with self._lock:
             game = self._load_locked(self._normalize_game_id(game_id))
-            self._settle_if_due_locked(game)
-            self._act_locked(game, lambda g: g.pause(self.clock.now()))
+            self._act_locked(game, game.pause)
             return game.summary()
 
     def resume(self, game_id: str | uuid.UUID) -> dict[str, Any]:
         """Admin resume: same turn number, full fresh deadline."""
         with self._lock:
             game = self._load_locked(self._normalize_game_id(game_id))
-            self._act_locked(game, lambda g: g.resume(self.clock.now()))
+            self._act_locked(game, game.resume)
             return game.summary()
 
     def terminate(self, game_id: str | uuid.UUID) -> dict[str, Any]:
         """Admin termination of any unfinished game (after any due timeout)."""
         with self._lock:
             game = self._load_locked(self._normalize_game_id(game_id))
-            self._settle_if_due_locked(game)
-            self._act_locked(game, lambda g: g.terminate(self.clock.now()))
+            self._act_locked(game, game.terminate)
             return game.summary()
 
     # ------------------------------------------------------------------
@@ -444,9 +439,10 @@ class PolytoeService:
         with self._lock:
             game_id, letter = self._resolve(token)
             game = self._load_locked(game_id)
-            self._settle_if_due_locked(game)
             if game.phase == WAITING and not game.seats[letter].joined:
-                self._act_locked(game, lambda g: g.join(letter, self.clock.now()))
+                self._act_locked(game, lambda now: game.join(letter, now))
+            elif game.phase == ACTIVE:
+                self._act_locked(game)
             return game.player_state(letter)
 
     def move(
@@ -466,9 +462,9 @@ class PolytoeService:
         with self._lock:
             letter, game_id = self._resolve_seat(game_id, token)
             game = self._load_locked(game_id)
-            self._settle_if_due_locked(game)
-            now = self.clock.now()
-            events = self._act_locked(game, lambda g: g.move(letter, turn, x, y, now))
+            events = self._act_locked(
+                game, lambda now: game.move(letter, turn, x, y, now)
+            )
             move_event = next(e for e in events if e["type"] == "move")
             # Built under the lock: a later writer that rolls back can never
             # leak its cursor into this committed response (API.md).
@@ -485,9 +481,7 @@ class PolytoeService:
         with self._lock:
             letter, game_id = self._resolve_seat(game_id, token)
             game = self._load_locked(game_id)
-            self._settle_if_due_locked(game)
-            now = self.clock.now()
-            events = self._act_locked(game, lambda g: g.chat(letter, message, now))
+            events = self._act_locked(game, lambda now: game.chat(letter, message, now))
             chat_event = next(e for e in events if e["type"] == "chat")
             # Built under the lock, like the move response.
             return {
@@ -631,15 +625,12 @@ class PolytoeService:
         """
         settled = 0
         with self._lock:
-            now = self.clock.now()
             for row in self._storage.unfinished_rows():
-                if row["phase"] != ACTIVE or row["turn_deadline"] is None:
-                    continue
-                if eng.parse_ts(row["turn_deadline"]) > now:
+                if row["phase"] != ACTIVE:
                     continue
                 game = self._load_locked(row["game_id"])
-                self._act_locked(game, lambda g: g.settle(now))
-                settled += 1
+                if self._act_locked(game):
+                    settled += 1
         return settled
 
     # ------------------------------------------------------------------
@@ -653,12 +644,13 @@ class PolytoeService:
     def _restart_pause(self) -> None:
         """Pause any active match before timers or requests are served."""
         with self._lock:
-            now = self.clock.now()
             for row in self._storage.unfinished_rows():
                 if row["phase"] != ACTIVE:
                     continue
                 game = self._load_locked(row["game_id"])
-                self._act_locked(game, lambda g: g.pause(now, "restart"))
+                self._act_locked(
+                    game, lambda now: game.pause(now, "restart"), settle=False
+                )
 
     def _normalize_game_id(self, game_id: Any) -> str:
         if isinstance(game_id, uuid.UUID):
@@ -703,7 +695,6 @@ class PolytoeService:
         game = Game.from_events(self._storage.event_payloads(game_id))
         self._verify_projection(game, row)
         self._games[game_id] = game
-        self._persisted[game_id] = game.last_event_id
         return game
 
     def _verify_projection(self, game: Game, row: Any) -> None:
@@ -779,38 +770,57 @@ class PolytoeService:
             )
 
     def _act_locked(
-        self, game: Game, call: Callable[[Game], list[dict[str, Any]]]
+        self,
+        game: Game,
+        decision: Callable[[dt.datetime], list[dict[str, Any]]] | None = None,
+        *,
+        settle: bool = True,
     ) -> list[dict[str, Any]]:
-        """Run one engine decision inside the write transaction and persist.
+        """Settle and decide at one instant under BEGIN IMMEDIATE.
 
-        The authoritative game/deadline check happens inside ``BEGIN
-        IMMEDIATE``: ``call`` settles a due deadline first and can raise
-        after folding settle events into the log; those events are still
-        committed and published even when the caller sees the ``EngineError``
-        (timeout-before-rejection). The service lock is held throughout, so
-        no other writer can interleave with the decision.
+        Only restart pause skips settlement. A rules rejection leaves the
+        timeout effects to commit; a transaction failure never retries them.
         """
         game_id = str(game.game_id)
-        cursor = self._persisted.get(game_id, 0)
+        rejection = None
         try:
             with self._storage.transaction():
-                events = call(game)
+                # The single writer's cached fold must still represent this
+                # committed head and turn before it can make a decision.
+                row = self._storage.game_row(game_id)
+                if (
+                    row is None
+                    or row["last_event_id"] != game.last_event_id
+                    or row["phase"] != game.phase
+                    or row["turn"] != game.turn
+                    or row["current_player"] != game.current_player
+                    or row["turn_deadline"]
+                    != (format_ts(game.turn_deadline) if game.turn_deadline else None)
+                ):
+                    raise RuntimeError(f"game projection changed for {game_id}")
+                now = self.clock.now()
+                events = game.settle(now) if settle else []
+                if decision is not None:
+                    cursor = game.last_event_id
+                    try:
+                        action_events = decision(now)
+                    except EngineError as error:
+                        if game.last_event_id != cursor:
+                            # Never commit partial effects of a failed action.
+                            raise
+                        rejection = error
+                    else:
+                        events.extend(action_events)
                 self._append_locked(game, events)
-        except EngineError:
-            # The transaction rolled back before anything was written; the
-            # settle events folded into the game object still commit.
-            pending = game.events_after(cursor)
-            if pending:
-                self._flush_locked(game, pending)
-            raise
         except BaseException:
-            # Rollback safety: evict the modified cached state so nothing
-            # serves uncommitted facts; the next access replays committed
-            # events and re-verifies the projection.
-            self._evict_locked(game_id)
+            # Recover from committed facts on next access, even if the
+            # pre-commit seam raised an EngineError.
+            self._games.pop(game_id, None)
             raise
-        self._persisted[game_id] = game.last_event_id
-        self._notifier.publish()
+        if events:
+            self._notifier.publish()
+        if rejection is not None:
+            raise rejection
         return events
 
     def _append_locked(self, game: Game, events: list[dict[str, Any]]) -> None:
@@ -823,32 +833,14 @@ class PolytoeService:
         self._storage.update_seat_rows(game)
         self._storage.insert_marks(game_id, events)
 
-    def _flush_locked(self, game: Game, events: list[dict[str, Any]]) -> None:
-        """Commit pending events atomically, publish only after commit."""
-        if not events:
-            return
-        game_id = str(game.game_id)
-        try:
-            with self._storage.transaction():
-                self._append_locked(game, events)
-        except BaseException:
-            self._evict_locked(game_id)
-            raise
-        self._persisted[game_id] = game.last_event_id
-        self._notifier.publish()
-
-    def _evict_locked(self, game_id: str) -> None:
-        """Drop modified cached state; recover from committed facts only."""
-        self._games.pop(game_id, None)
-        self._persisted.pop(game_id, None)
-
     def _settle_if_due_locked(self, game: Game) -> None:
         """Settle a due deadline before serving this request."""
         if game.phase != ACTIVE or game.turn_deadline is None:
             return
-        now = self.clock.now()
-        if now >= game.turn_deadline:
-            self._act_locked(game, lambda g: g.settle(now))
+        # Keep ordinary snapshot reads out of the write path. If due, the
+        # transaction rechecks the deadline and samples its own decision time.
+        if self.clock.now() >= game.turn_deadline:
+            self._act_locked(game)
 
     def _summary_from_row(self, row: Any) -> dict[str, Any]:
         """Summary view straight from the projection row (no replay)."""

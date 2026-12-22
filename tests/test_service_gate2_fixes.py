@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from conftest import T0, small_config, wait_until
@@ -49,83 +50,106 @@ def db_path(db_path) -> str:
     return str(db_path / "polytoe.db")
 
 
+class LockProbe:
+    """Keep the real service lock, but control its acquisition/release edges."""
+
+    def __init__(self, lock, *, on_contention=None, after_exit=None):
+        self.lock = lock
+        self.on_contention = on_contention
+        self.after_exit = after_exit
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            if self.on_contention:
+                self.on_contention()
+            assert self.lock.acquire(timeout=5)
+
+    def __exit__(self, *exc):
+        self.lock.release()
+        if self.after_exit:
+            self.after_exit()
+
+
 class TestResponseCursors:
-    def test_move_cursor_unaffected_by_rolled_back_writer(self, tmp_path):
-        clock = FakeClock(T0)
-        owner = {"thread": None}
+    @pytest.mark.parametrize("action", ["move", "chat"])
+    def test_cursor_unaffected_by_rolled_back_writer(self, service, action):
+        game_id, seats = seated_and_joined(service)
+        head = service._storage.game_row(game_id)["last_event_id"]
+        version = service.notifier.version()
+        unlocked = threading.Event()
+        staged = threading.Event()
+        release = threading.Event()
+
+        def after_exit():
+            # Interrupt the first caller immediately after unlocking. Any
+            # cursor read outside the lock will see the uncommitted pause.
+            if not unlocked.is_set():
+                unlocked.set()
+                assert staged.wait(5)
 
         def before_commit():
-            if threading.current_thread() is owner["thread"]:
+            if unlocked.is_set():
+                staged.set()
+                assert release.wait(5)
                 raise OSError("injected rollback")
 
-        service = PolytoeService.open(
-            tmp_path / "d", clock=clock, before_commit=before_commit
-        )
-        try:
-            game_id, tokens = seated_and_joined(service)
-            head = service.get_summary(game_id)["last_event_id"]
-            barrier = threading.Barrier(2, timeout=10)
-            result: dict = {}
+        def pause():
+            assert unlocked.wait(5)
+            service.pause(game_id)
 
-            def mover():
-                barrier.wait()
-                try:
-                    result["move"] = service.move(game_id, tokens["A"], 1, 0, 0)
-                except EngineError as error:
-                    result["error"] = error
-
-            def pauser():
-                barrier.wait()
-                owner["thread"] = threading.current_thread()
-                try:
-                    service.pause(game_id)
-                except OSError:
-                    result["rolled_back"] = True
-                finally:
-                    owner["thread"] = None
-
-            threads = [threading.Thread(target=mover), threading.Thread(target=pauser)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(15)
-            assert "error" not in result
-            # The response reports exactly this move's committed cursor.
-            assert result["move"]["last_event_id"] == head + 2
-            summary = service.get_summary(game_id)
-            assert summary["status"] == "active"
-            assert summary["last_event_id"] == head + 2
-        finally:
-            service.shutdown()
+        service._lock = LockProbe(service._lock, after_exit=after_exit)
+        service._storage._before_commit = before_commit
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            writer = pool.submit(pause)
+            try:
+                if action == "move":
+                    result = service.move(game_id, seats["A"], 1, 0, 0)
+                    head += 2
+                else:
+                    result = service.send_chat(game_id, seats["A"], "hello")
+                    head += 1
+                assert staged.is_set()
+                assert service._games[game_id].last_event_id == head + 1
+                assert result["last_event_id"] == head
+                assert service.notifier.version() == version + 1
+            finally:
+                release.set()
+            with pytest.raises(OSError, match="injected rollback"):
+                writer.result(timeout=5)
+        row = service._storage.game_row(game_id)
+        assert row["phase"] == "active"
+        assert row["last_event_id"] == head
+        assert service.notifier.version() == version + 1
 
 
 class TestDeadlineSerialization:
-    def test_rolled_back_deadline_write_keeps_committed_wake(self, tmp_path):
-        clock = FakeClock(T0)
-        fail = {"on": False}
+    def test_rolled_back_deadline_write_keeps_committed_wake(self, service):
+        game_id, _ = seated_and_joined(service)
+        head = service._storage.game_row(game_id)["last_event_id"]
+        committed = service.earliest_deadline()
+        assert committed == T0 + dt.timedelta(minutes=2)
+        staged = threading.Event()
+        reading = threading.Event()
 
         def before_commit():
-            if fail["on"]:
-                raise OSError("injected rollback")
+            assert service._storage.earliest_deadline() is None
+            staged.set()
+            assert reading.wait(5)
+            raise OSError("injected rollback")
 
-        service = PolytoeService.open(
-            tmp_path / "d", clock=clock, before_commit=before_commit
-        )
-        try:
-            game_id, _ = seated_and_joined(service)
-            committed = service.earliest_deadline()
-            assert committed == clock.now() + dt.timedelta(minutes=2)
-            fail["on"] = True
-            with pytest.raises(OSError):
-                service.pause(game_id)
-            fail["on"] = False
-            # The scheduler's next wake is computed from committed facts only.
+        service._lock = LockProbe(service._lock, on_contention=reading.set)
+        service._storage._before_commit = before_commit
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            writer = pool.submit(service.pause, game_id)
+            assert staged.wait(5)
+            # The reader attempts the service lock while the deadline is NULL.
             assert service.earliest_deadline() == committed
-            summary = service.get_summary(game_id)
-            assert summary["status"] == "active"
-            assert summary["turn_deadline"] is not None
-        finally:
-            service.shutdown()
+            assert reading.is_set()
+            with pytest.raises(OSError, match="injected rollback"):
+                writer.result(timeout=5)
+        row = service._storage.game_row(game_id)
+        assert row["phase"] == "active"
+        assert row["last_event_id"] == head
 
 
 class TestShutdown:
@@ -390,6 +414,97 @@ class TestReplayParityDepth:
         )
 
 
+class TestAtomicDecisions:
+    @pytest.mark.parametrize(
+        "action, error, effects",
+        [
+            ("pause", None, ["game_paused"]),
+            ("terminate", None, ["game_terminated"]),
+            ("resume", "invalid_state", []),
+            ("move", "stale_turn", []),
+            ("chat", None, ["chat"]),
+        ],
+    )
+    def test_deadline_reached_during_authoritative_read(
+        self, service, monkeypatch, action, error, effects
+    ):
+        game_id, seats = seated_and_joined(service)
+        storage = service._storage
+        game_row = storage.game_row
+        head = game_row(game_id)["last_event_id"]
+        now = service.clock.now
+        version = service.notifier.version()
+        samples = []
+        commits = []
+
+        def read_row(key):
+            row = game_row(key)
+            if storage._conn.in_transaction:
+                service.clock.advance(120)
+            return row
+
+        def sample():
+            assert storage._conn.in_transaction
+            samples.append(now())
+            return samples[-1]
+
+        def before_commit():
+            # Advancing fake time wakes waiters; the write must not yet do so.
+            assert service.notifier.version() == version + 1
+            commits.append(game_row(game_id)["last_event_id"])
+
+        monkeypatch.setattr(storage, "game_row", read_row)
+        monkeypatch.setattr(service.clock, "now", sample)
+        storage._before_commit = before_commit
+        actions = {
+            "pause": lambda: service.pause(game_id),
+            "terminate": lambda: service.terminate(game_id),
+            "resume": lambda: service.resume(game_id),
+            "move": lambda: service.move(game_id, seats["A"], 1, 0, 0),
+            "chat": lambda: service.send_chat(game_id, seats["A"], "hello"),
+        }
+        if error:
+            with pytest.raises(EngineError) as info:
+                actions[action]()
+            assert info.value.code == error
+        else:
+            actions[action]()
+        assert samples == [T0 + dt.timedelta(seconds=120)]
+        assert commits == [head + 2 + len(effects)]
+        assert service.notifier.version() == version + 2
+        assert not storage._conn.in_transaction
+        events = storage.event_payloads(game_id)[head:]
+        assert [e["type"] for e in events] == ["turn_timeout", "turn_started", *effects]
+        assert {e["at"] for e in events} == {"2026-01-01T12:02:00Z"}
+        assert storage.count_marks(game_id) == 0
+
+    @pytest.mark.parametrize("due", [False, True])
+    def test_pre_commit_engine_error_never_retries_or_publishes(self, service, due):
+        game_id, seats = seated_and_joined(service)
+        storage = service._storage
+        head = storage.game_row(game_id)["last_event_id"]
+        if due:
+            service.clock.advance(120)
+        version = service.notifier.version()
+        attempts = []
+
+        def fail_once():
+            attempts.append(storage.game_row(game_id)["last_event_id"])
+            if len(attempts) == 1:
+                raise EngineError("injected_failure", "pre-commit failure")
+
+        storage._before_commit = fail_once
+        with pytest.raises(EngineError) as info:
+            service.move(game_id, seats["A"], 1, 0, 0)
+        assert info.value.code == "injected_failure"
+        assert attempts == [head + 2]
+        assert service.notifier.version() == version
+        assert game_id not in service._games
+        assert storage.game_row(game_id)["last_event_id"] == head
+        assert len(storage.event_payloads(game_id)) == head
+        assert storage.count_marks(game_id) == 0
+
+
 class TestTimeoutFirstAdmin:
     def test_due_timeout_settles_before_rejected_pause(self, service):
         game_id, tokens = seated_and_joined(service, max_consecutive_timeouts=1)
@@ -467,42 +582,60 @@ class TestSchedulerCommits:
         finally:
             service.shutdown()
 
-    def test_exact_deadline_race_between_move_and_scheduler(self, tmp_path):
-        clock = FakeClock(T0)
-        service = PolytoeService.open(tmp_path / "d", clock=clock)
-        try:
-            service.start()
-            game_id, tokens = seated_and_joined(service)
-            barrier = threading.Barrier(2, timeout=10)
-            outcome: dict = {}
+    @pytest.mark.parametrize("scheduler_first", [True, False])
+    def test_exact_deadline_race_between_move_and_scheduler(
+        self, service, scheduler_first
+    ):
+        game_id, seats = seated_and_joined(service)
+        head = service._storage.game_row(game_id)["last_event_id"]
+        scheduler_due = threading.Event()
+        staged = threading.Event()
+        contended = threading.Event()
+        done = threading.Event()
+        settlements = []
+        settle_due = service.settle_due
 
-            def mover():
-                barrier.wait()
-                try:
-                    outcome["move"] = service.move(game_id, tokens["A"], 1, 0, 0)
-                except EngineError as error:
-                    outcome["error"] = error.code
+        def scheduler_settle():
+            scheduler_due.set()
+            if not scheduler_first:
+                assert staged.wait(5)
+            count = settle_due()
+            settlements.append(count)
+            done.set()
+            return count
 
-            thread = threading.Thread(target=mover)
-            thread.start()
-            service.clock.advance(120)  # the deadline is exactly due
-            barrier.wait()  # release the mover against the scheduler wake
-            thread.join(15)
-            # Exactly one winner; both outcomes are consistent.
-            if "error" in outcome:
-                assert outcome["error"] == "stale_turn"
-            board = service.get_board(game_id)
-            assert sum(row.count("A") for row in board["board"]) <= 1
-            kinds = [e["type"] for e in service.events_page(game_id)["events"]]
-            timeouts = [e for e in kinds if e == "turn_timeout"]
-            if "error" in outcome:
-                assert timeouts
-                assert board["current_player"] == "B"
-            else:
-                assert board["turn"] == 2
-                assert board["current_player"] == "B"
-        finally:
-            service.shutdown()
+        def before_commit():
+            # Hold the first writer until the other attempts the service lock.
+            staged.set()
+            assert contended.wait(5)
+
+        service._lock = LockProbe(service._lock, on_contention=contended.set)
+        service._storage._before_commit = before_commit
+        service.settle_due = scheduler_settle
+        service.start()
+        service.clock.advance(120)
+        assert scheduler_due.wait(5)
+        if scheduler_first:
+            assert staged.wait(5)
+        with pytest.raises(EngineError) as info:
+            service.move(game_id, seats["A"], 1, 0, 0)
+        assert info.value.code == "stale_turn"
+        assert done.wait(5)
+        assert settlements == [int(scheduler_first)]
+        assert contended.is_set()
+        # Inspect durable facts, never a service read that could settle a turn.
+        row = service._storage.game_row(game_id)
+        assert (row["turn"], row["current_player"], row["last_event_id"]) == (
+            2,
+            "B",
+            head + 2,
+        )
+        assert row["move_count"] == service._storage.count_marks(game_id) == 0
+        events = service._storage.event_payloads(game_id)[head:]
+        assert [(e["type"], e["player"], e["turn"]) for e in events] == [
+            ("turn_timeout", "A", 1),
+            ("turn_started", "B", 2),
+        ]
 
 
 CRASH_SCRIPT = """\
