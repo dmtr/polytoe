@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta, timezone
+from typing import ClassVar
 
 import pytest
 
@@ -95,8 +96,9 @@ class TestCreationAndJoin:
         assert view["turn_started_at"] is None
         assert view["turn_deadline"] is None
         assert view["players_joined"] == 0
-        assert view["result"] is None
-        assert [p["letter"] for p in view["players"]] == ["A", "B", "C"]
+        detail = game.detail()
+        assert detail["result"] is None
+        assert [p["letter"] for p in detail["players"]] == ["A", "B", "C"]
 
     def test_last_join_starts_turn_one_regardless_of_join_order(self):
         game = Game.create(GAME_ID, cfg(), T0)
@@ -266,7 +268,8 @@ class TestWins:
         assert finished["winner"] == "A"
         assert finished["lines"] == [{"start": [0, 0], "end": [2, 0]}]
         assert game.phase == "finished"
-        assert game.summary()["result"] == {
+        assert game.summary()["status"] == "finished"
+        assert game.detail()["result"] == {
             "reason": "line",
             "winner": "A",
             "lines": [{"start": [0, 0], "end": [2, 0]}],
@@ -473,7 +476,7 @@ class TestWins:
             ],
         )
         assert game.phase == "active"
-        players = {p["letter"]: p for p in game.summary()["players"]}
+        players = {p["letter"]: p for p in game.detail()["players"]}
         assert players["A"]["longest_line"] == 4
         assert players["B"]["longest_line"] == 1
         assert players["C"]["longest_line"] == 2
@@ -738,7 +741,7 @@ class TestPauseResumeTerminate:
         assert events[0]["type"] == "game_terminated"
         assert events[0]["turn"] == 0
         assert waiting.phase == "terminated"
-        assert waiting.summary()["result"] == {
+        assert waiting.detail()["result"] == {
             "reason": "admin",
             "winner": None,
             "lines": [],
@@ -765,7 +768,7 @@ class TestPauseResumeTerminate:
                 ("A", 0, 2),
             ],
         )
-        view = game.summary()
+        view = game.detail()
         assert view["status"] == "finished"
         assert view["current_player"] is None
         assert view["turn_deadline"] is None
@@ -876,46 +879,59 @@ class TestChat:
 
 
 class TestViews:
-    def test_summary_shape(self):
+    SUMMARY_KEYS: ClassVar[set[str]] = {
+        "game_id",
+        "created_at",
+        "status",
+        "players_joined",
+        "max_players",
+        "move_count",
+        "max_moves",
+        "turn",
+        "current_player",
+        "turn_started_at",
+        "turn_deadline",
+        "last_event_id",
+    }
+    PLAYER_FIELDS: ClassVar[set[str]] = {
+        "letter",
+        "joined",
+        "eliminated",
+        "consecutive_timeouts",
+        "moves",
+        "messages",
+        "longest_line",
+    }
+
+    def test_summary_is_exactly_the_base_documented_keys(self):
         game = started()
         view = game.summary()
-        assert set(view) == {
-            "game_id",
-            "created_at",
-            "status",
-            "players_joined",
-            "max_players",
-            "move_count",
-            "max_moves",
-            "turn",
-            "current_player",
-            "turn_started_at",
-            "turn_deadline",
-            "last_event_id",
-            "config",
-            "players",
-            "result",
-        }
+        assert set(view) == self.SUMMARY_KEYS
         assert view["players_joined"] == 3
         assert view["max_players"] == 3
         assert view["turn_deadline"] == "2026-01-01T12:02:00Z"
         assert view["last_event_id"] == 6
-        assert view["config"] == cfg().to_dict()
-        assert set(view["players"][0]) == {
-            "letter",
-            "joined",
-            "eliminated",
-            "consecutive_timeouts",
-            "moves",
-            "messages",
-            "longest_line",
-        }
 
-    def test_board_view_shape_and_contents(self):
+    def test_detail_is_summary_plus_config_players_result(self):
+        game = started()
+        view = game.detail()
+        assert set(view) == self.SUMMARY_KEYS | {"config", "players", "result"}
+        assert view["config"] == cfg().to_dict()
+        assert view["result"] is None
+        assert [p["letter"] for p in view["players"]] == ["A", "B", "C"]
+        assert set(view["players"][0]) == self.PLAYER_FIELDS
+
+    def test_board_view_is_summary_plus_board_fields_only(self):
         game = started()
         place(game, "A", 1, 1)
         place(game, "B", 3, 2)
         view = game.board_view()
+        assert set(view) == self.SUMMARY_KEYS | {
+            "width",
+            "height",
+            "win_length",
+            "board",
+        }
         assert view["width"] == 5
         assert view["height"] == 5
         assert view["win_length"] == 3
@@ -928,6 +944,27 @@ class TestViews:
         ]
         assert view["move_count"] == 2
 
+    def test_player_state_is_summary_plus_seat_fields_only(self):
+        game = started()
+        game.chat("B", "hello", T0)
+        view = game.player_state("A")
+        assert set(view) == self.SUMMARY_KEYS | {
+            "letter",
+            "joined",
+            "eliminated",
+            "is_my_turn",
+            "consecutive_timeouts",
+            "chat_messages_remaining",
+            "chat_max_length",
+        }
+        assert view["letter"] == "A"
+        assert view["is_my_turn"] is True
+        assert view["chat_messages_remaining"] == 3
+        assert view["chat_max_length"] == 500
+        assert game.player_state("B")["is_my_turn"] is False
+        game.pause(T0, "admin")
+        assert game.player_state("A")["is_my_turn"] is False
+
     def test_event_ids_consecutive_per_game(self):
         game = started()
         place(game, "A", 0, 0)
@@ -935,3 +972,213 @@ class TestViews:
         game.settle(DEADLINE + TIMEOUT)
         assert [e["id"] for e in game.events] == list(range(1, len(game.events) + 1))
         assert game.last_event_id == len(game.events)
+
+
+class TestMutationIsolation:
+    """Returned views and event records must never rewrite committed facts."""
+
+    @staticmethod
+    def _finished_game():
+        # A wins on turn 7 with one nested line segment.
+        game = started()
+        run(
+            game,
+            [
+                ("A", 0, 0),
+                ("B", 0, 1),
+                ("C", 0, 2),
+                ("A", 1, 0),
+                ("B", 1, 1),
+                ("C", 1, 2),
+                ("A", 2, 0),
+            ],
+        )
+        return game
+
+    @staticmethod
+    def _snapshot(game):
+        return {
+            "summary": game.summary(),
+            "detail": game.detail(),
+            "events": game.events,
+        }
+
+    def test_mutating_result_never_changes_next_snapshot_or_replay(self):
+        game = self._finished_game()
+        before = self._snapshot(game)
+        result = game.detail()["result"]
+        result["winner"] = "C"
+        result["lines"].append({"start": [9, 9], "end": [9, 9]})
+        assert game.detail() == before["detail"]
+        assert game.summary() == before["summary"]
+        replayed = Game.from_events(before["events"])
+        assert replayed.detail()["result"]["winner"] == "A"
+        assert game.outcome["winner"] == "A"
+
+    def test_mutating_returned_views_never_changes_state(self):
+        game = started()
+        place(game, "A", 1, 1)
+        before = self._snapshot(game)
+        for view in (
+            game.summary(),
+            game.detail(),
+            game.board_view(),
+            game.player_state("A"),
+        ):
+            view["status"] = "finished"
+            view["move_count"] = 999
+        board = game.board_view()
+        board["board"].append("XXX")
+        board["board"][0] = "ZZZZZ"
+        players = game.detail()["players"]
+        players.append({"letter": "Z"})
+        config = game.detail()["config"]
+        config["board_width"] = 999
+        assert self._snapshot(game) == before
+        assert game.marks == {(1, 1): "A"}
+
+    def test_mutating_move_return_values_never_rewrites_history(self):
+        game = started()
+        events = place(game, "A", 0, 0)
+        events[0]["x"] = 99
+        events[0]["y"] = 99
+        events[1]["player"] = "C"
+        assert game.events[0]["type"] == "game_created"
+        assert game.events[-2]["x"] == 0
+        assert game.events[-1]["player"] == "B"
+        assert game.marks == {(0, 0): "A"}
+        replayed = Game.from_events(game.events)
+        assert replayed.marks == {(0, 0): "A"}
+        assert replayed.events == game.events
+
+    def test_mutating_nested_lines_of_winning_move_never_rewrites_log(self):
+        game = started()
+        run(
+            game,
+            [
+                ("A", 0, 0),
+                ("B", 0, 1),
+                ("C", 0, 2),
+                ("A", 1, 0),
+                ("B", 1, 1),
+                ("C", 1, 2),
+            ],
+        )
+        events = place(game, "A", 2, 0)  # the winning move
+        before = self._snapshot(game)
+        finished = events[-1]
+        assert finished["type"] == "game_finished"
+        finished["lines"][0]["start"][0] = 99
+        finished["lines"].clear()
+        assert self._snapshot(game) == before
+        assert game.events == before["events"]
+        assert (
+            Game.from_events(game.events).detail()["result"]
+            == before["detail"]["result"]
+        )
+
+    def test_mutating_chat_return_never_rewrites_transcript(self):
+        game = started()
+        event = game.chat("B", "hello", T0)[0]
+        event["message"] = "goodbye"
+        event["id"] = 999
+        assert game.events[-1]["id"] == 7
+        assert game.events[-1]["message"] == "hello"
+        replayed = Game.from_events(game.events)
+        assert replayed.seats["B"].messages == 1
+        assert replayed.events[-1]["message"] == "hello"
+
+    def test_mutating_join_pause_resume_returns_isolated(self):
+        game = Game.create(GAME_ID, cfg(), T0)
+        created = game.events[0]
+        joined = game.join("A", T0)[0]
+        joined["player"] = "C"
+        assert game.events[1]["player"] == "A"
+        assert created["type"] == "game_created"
+        created["config"]["max_moves"] = 1
+        assert game.config.max_moves == 25
+        game.join("B", T0)
+        game.join("C", T0)
+        paused = game.pause(T0, "restart")[0]
+        paused["reason"] = "admin"
+        assert game.events[-1]["reason"] == "restart"
+        resumed = game.resume(T0 + TIMEOUT)[0]
+        resumed["turn"] = 99
+        assert game.events[-1]["turn"] == 1
+        terminated = game.terminate(T0 + 2 * TIMEOUT)[0]
+        terminated["turn"] = 99
+        assert game.events[-1]["turn"] == 1
+        replayed = Game.from_events(game.events)
+        assert replayed.events == game.events
+        assert replayed.summary() == game.summary()
+
+    def test_mutating_timeout_settle_return_is_isolated(self):
+        game = started()
+        events = game.settle(DEADLINE)
+        assert [e["type"] for e in events] == ["turn_timeout", "turn_started"]
+        events[0]["consecutive_timeouts"] = 99
+        events[1]["player"] = "C"
+        assert game.events[-2]["consecutive_timeouts"] == 1
+        assert game.events[-1]["player"] == "B"
+        assert game.seats["A"].consecutive_timeouts == 1
+        assert Game.from_events(game.events).seats["A"].consecutive_timeouts == 1
+
+    def test_mutating_exposed_history_never_rewrites_log(self):
+        game = self._finished_game()
+        before = self._snapshot(game)
+        history = game.events
+        history[0]["config"]["win_length"] = 2
+        history[-1]["winner"] = "B"
+        del history[2:]
+        assert game.events == before["events"]
+        assert game.config.win_length == 3
+        assert game.outcome["winner"] == "A"
+        assert game.detail() == before["detail"]
+
+    def test_mutating_replay_input_never_alters_replayed_game(self):
+        source = self._finished_game()
+        events = source.events
+        replayed = Game.from_events(events)
+        assert replayed.summary() == source.summary()
+        # Mutate the input stream and its nested structures afterwards.
+        events[0]["config"]["board_width"] = 1
+        events[-1]["lines"][0]["end"] = [9, 9]
+        events.append({"id": 999, "type": "chat"})
+        assert replayed.events == source.events
+        assert replayed.config.board_width == 5
+        assert replayed.outcome["lines"] == [{"start": [0, 0], "end": [2, 0]}]
+        assert replayed.summary() == source.summary()
+
+    def test_events_after_returns_detached_suffix_only(self):
+        game = self._finished_game()
+        assert [e["id"] for e in game.events_after(0)] == [e["id"] for e in game.events]
+        tail = game.events_after(6)  # ids 7..: the first move effects
+        assert [e["id"] for e in tail] == list(range(7, len(game.events) + 1))
+        tail[0]["x"] = 99
+        tail[-1]["lines"].clear()
+        assert game.events[6]["x"] == 0
+        assert game.events[-1]["lines"] == [{"start": [0, 0], "end": [2, 0]}]
+        assert game.events_after(0) == game.events
+        assert game.events_after(len(game.events)) == []
+        for bad in (-1, "0", 1.0, True):
+            with expect("invalid_request"):
+                game.events_after(bad)
+
+    def test_timeout_before_rejection_is_persistable_via_events_after(self):
+        # Service pattern: a rejected action that first settles a due
+        # deadline returns nothing, but events_after(cursor) yields exactly
+        # the committed timeout events for persistence.
+        game = started(cfg(max_consecutive_timeouts=1))
+        cursor = game.last_event_id
+        with expect("eliminated"):
+            game.move("A", 1, 0, 0, DEADLINE)
+        committed = game.events_after(cursor)
+        assert [e["type"] for e in committed] == [
+            "turn_timeout",
+            "player_eliminated",
+            "turn_started",
+        ]
+        replayed = Game.from_events(game.events)
+        assert replayed.summary() == game.summary()
+        assert replayed.board_view() == game.board_view()
+        assert replayed.events_after(cursor) == committed

@@ -45,10 +45,12 @@ def place(game, letter, x, y, now=T0):
 
 def assert_same_projection(game, replayed):
     assert replayed.summary() == game.summary()
+    assert replayed.detail() == game.detail()
     assert replayed.board_view() == game.board_view()
     for letter in sorted(game.seats):
         assert replayed.player_state(letter) == game.player_state(letter)
     assert replayed.events == game.events
+    assert replayed.events_after(0) == game.events_after(0)
     assert replayed.last_event_id == game.last_event_id
     assert replayed.marks == game.marks
     assert replayed.outcome == game.outcome

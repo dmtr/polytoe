@@ -11,18 +11,38 @@ Service integration contract (phase 2 worker):
 - Call ``game.settle(now)`` whenever a deadline may be due (scheduler wake or
   before serving a request). ``move()``/``chat()`` also settle first internally,
   so timeout effects are already committed to the projection even when the
-  submitted action is then rejected with ``EngineError``; persist
-  ``game.events`` (the append-only stream, ids consecutive from 1 per game)
-  and the projection in one transaction, notify only after commit.
+  submitted action is then rejected with ``EngineError``; persist those newly
+  committed events and the projection in one transaction, notify only after
+  commit.
+- The decision methods return only the newly committed events, as detached
+  records: mutating a returned event or view can never rewrite the private
+  append-only log (``game._events``, ids consecutive from 1 per game) nor the
+  projection. Persist per action by appending the returned records (constant
+  per turn); never copy or re-read the whole history per action.
+- ``game.events_after(cursor)`` is the efficient detached read of the events
+  with ids greater than ``cursor`` (``0`` means the full stream): it copies
+  only the requested suffix, not the log. Use it for incremental persistence
+  and for the timeout-before-rejection case: when a submitted action settles a
+  due deadline and is then rejected with ``EngineError``, the timeout events
+  are already in the log after the caller's cursor even though the rejected
+  call returned nothing — re-read ``events_after(last_persisted_id)`` and
+  persist what it returns. ``game.events`` is a detached full-stream snapshot
+  (O(n) per access) kept for replay seeds and tests.
 - Event ids are integral per-game cursors; ``at`` timestamps are UTC RFC 3339
   strings with ``Z``. Never write an event without folding it, and never fold
-  an event this module did not emit.
+  an event this module did not emit (or ``from_events`` did not detach).
 - Decisions are separated from replay: every state change goes through
   ``Game._apply`` (the fold step), and ``Game.from_events(events)`` replays a
-  committed stream into an equivalent projection. Keep a parity check that
-  folding the persisted stream reproduces the persisted projection.
-- ``summary()``, ``board_view()`` and ``player_state(letter)`` produce
-  JSON-ready public dicts per API.md; private data must never be added.
+  committed stream into an equivalent projection, storing detached copies so
+  later mutation of the input cannot alter the replayed game. Keep a parity
+  check that folding the persisted stream reproduces the persisted projection.
+- ``summary()`` is the API.md **Summary** base view (twelve keys, nothing
+  more). ``detail()`` is the GET G game-detail body (Summary plus ``config``,
+  ``players`` and ``result``); ``board_view()`` is GET G/board (Summary plus
+  ``width``, ``height``, ``win_length``, ``board``); ``player_state(letter)``
+  is GET G/me (Summary plus the seven per-seat fields). All four produce
+  fresh JSON-ready public dicts per API.md; private data must never be added
+  and returned structures must never alias internal state.
 - Turn advancement is O(active-seat scan), win/longest-line detection walks
   only the four runs through the new mark, and the board is stored sparsely;
   nothing scans the whole board or event history per turn.
@@ -76,6 +96,22 @@ def format_ts(at: dt.datetime) -> str:
 def parse_ts(text: str) -> dt.datetime:
     """Inverse of format_ts."""
     return dt.datetime.fromisoformat(text)
+
+
+def _detach(value: Any) -> Any:
+    """Deep copy of the JSON-like event/view structures.
+
+    Dicts (any Mapping), lists and tuples are rebuilt; scalar values are
+    returned as-is. Used for every record handed to a caller so mutating a
+    returned view or event can never rewrite the private log or projection.
+    """
+    if isinstance(value, Mapping):
+        return {key: _detach(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_detach(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_detach(item) for item in value)
+    return value
 
 
 def as_utc(now: dt.datetime, name: str = "now") -> dt.datetime:
@@ -135,7 +171,8 @@ class Game:
         self.last_event_id: int = 0
         self.seats: dict[str, Seat] = {}
         self.marks: dict[tuple[int, int], str] = {}
-        self.events: list[dict[str, Any]] = []
+        # Private append-only log; all public reads return detached copies.
+        self._events: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------
     # Creation and replay (the public fold)
@@ -162,7 +199,12 @@ class Game:
 
     @classmethod
     def from_events(cls, events: Sequence[Mapping[str, Any]]) -> Game:
-        """Public fold: replay a committed event stream into a projection."""
+        """Public fold: replay a committed event stream into a projection.
+
+        Stores detached copies, so mutating the input (or its nested ``config``
+        and ``lines``) afterwards can never alter the replayed game's log or
+        projection.
+        """
         game = cls()
         for event in events:
             if not isinstance(event, Mapping):
@@ -172,8 +214,9 @@ class Game:
                     "invalid_request",
                     "event ids must be consecutive from 1 per game",
                 )
-            game._apply(dict(event))
-            game.events.append(dict(event))
+            stored = _detach(event)
+            game._apply(stored)
+            game._events.append(stored)
         return game
 
     # ------------------------------------------------------------------
@@ -361,13 +404,14 @@ class Game:
     # ------------------------------------------------------------------
 
     def _emit(self, kind: str, at: dt.datetime, **fields: Any) -> dict[str, Any]:
+        """Append to the private log and fold; return a detached record."""
         if kind not in EVENT_TYPES:
             raise EngineError("invalid_state", f"unknown event type {kind}")
         event = {"id": self.last_event_id + 1, "at": format_ts(at), "type": kind}
         event.update(fields)
         self._apply(event)
-        self.events.append(event)
-        return event
+        self._events.append(event)
+        return _detach(event)
 
     def _apply(self, event: dict[str, Any]) -> None:
         """Fold step: the only place projection state is changed."""
@@ -425,7 +469,8 @@ class Game:
             self.outcome = {
                 "reason": event["reason"],
                 "winner": event["winner"],
-                "lines": event["lines"],
+                # Detached so the projection never aliases the log entry.
+                "lines": _detach(event["lines"]),
             }
             self.turn_deadline = None
         elif kind == "game_terminated":
@@ -558,26 +603,16 @@ class Game:
         return lines
 
     # ------------------------------------------------------------------
-    # Public views (API.md shapes, JSON-ready)
+    # Public views (API.md shapes, JSON-ready, detached)
     # ------------------------------------------------------------------
 
     def summary(self) -> dict[str, Any]:
-        """Summary plus config, players and result."""
+        """API.md Summary: the twelve base keys, nothing more.
+
+        ``config``, ``players`` and ``result`` are reserved for the game
+        detail view; see ``detail()``.
+        """
         assert self.game_id is not None and self.created_at is not None
-        players = []
-        for letter in sorted(self.seats):
-            seat = self.seats[letter]
-            players.append(
-                {
-                    "letter": letter,
-                    "joined": seat.joined,
-                    "eliminated": seat.eliminated,
-                    "consecutive_timeouts": seat.consecutive_timeouts,
-                    "moves": seat.moves,
-                    "messages": seat.messages,
-                    "longest_line": seat.longest_line,
-                }
-            )
         return {
             "game_id": str(self.game_id),
             "created_at": format_ts(self.created_at),
@@ -597,13 +632,36 @@ class Game:
             if self.phase == ACTIVE and self.turn_deadline is not None
             else None,
             "last_event_id": self.last_event_id,
-            "config": self.config.to_dict(),
-            "players": players,
-            "result": self.outcome,
         }
 
+    def _player_views(self) -> list[dict[str, Any]]:
+        """Per-seat public counters, ordered by letter (detail field)."""
+        players = []
+        for letter in sorted(self.seats):
+            seat = self.seats[letter]
+            players.append(
+                {
+                    "letter": letter,
+                    "joined": seat.joined,
+                    "eliminated": seat.eliminated,
+                    "consecutive_timeouts": seat.consecutive_timeouts,
+                    "moves": seat.moves,
+                    "messages": seat.messages,
+                    "longest_line": seat.longest_line,
+                }
+            )
+        return players
+
+    def detail(self) -> dict[str, Any]:
+        """GET G game-detail body: Summary plus config, players and result."""
+        view = self.summary()
+        view["config"] = self.config.to_dict()
+        view["players"] = self._player_views()
+        view["result"] = _detach(self.outcome)
+        return view
+
     def board_view(self) -> dict[str, Any]:
-        """Summary plus width, height, win_length and dense ASCII rows."""
+        """GET G/board body: Summary plus width, height, win_length, board."""
         view = self.summary()
         width = self.config.board_width
         height = self.config.board_height
@@ -617,7 +675,7 @@ class Game:
         return view
 
     def player_state(self, letter: str) -> dict[str, Any]:
-        """PlayerState: Summary plus this seat's private-by-credential view."""
+        """GET G/me body: Summary plus this seat's credential-private view."""
         seat = self._seat(letter)
         view = self.summary()
         view.update(
@@ -632,3 +690,30 @@ class Game:
             }
         )
         return view
+
+    # ------------------------------------------------------------------
+    # Detached event access (persistence contract)
+    # ------------------------------------------------------------------
+
+    @property
+    def events(self) -> list[dict[str, Any]]:
+        """Detached full-stream snapshot; O(n) per access.
+
+        Replay seeds and tests only. Incremental persistence reads must use
+        ``events_after(cursor)`` so no action copies the whole history.
+        """
+        return [_detach(event) for event in self._events]
+
+    def events_after(self, cursor: int) -> list[dict[str, Any]]:
+        """Detached events with ids greater than ``cursor`` (0 → full stream).
+
+        Ids are consecutive from 1, so this copies only the requested suffix —
+        the efficient incremental access for persistence. Use it for the
+        timeout-before-rejection case: a rejected action that first settled a
+        due deadline commits timeout events past the caller's cursor without
+        returning them; re-read since the cursor and persist the result.
+        """
+        cursor = _require_int(cursor, "cursor")
+        if cursor < 0:
+            raise EngineError("invalid_request", "cursor must be nonnegative")
+        return [_detach(event) for event in self._events[cursor:]]
