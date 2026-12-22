@@ -268,8 +268,7 @@ class PolytoeService:
         self._scheduler = Scheduler(self)
         self._games: dict[str, Game] = {}
         self._closed = False
-        # Injectable elapsed-time source for long-poll budgets (tests).
-        self._monotonic: Callable[[], float] = time.monotonic
+        self._monotonic = clock.monotonic
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -313,17 +312,24 @@ class PolytoeService:
 
     def start(self) -> None:
         """Start serving: run the deadline scheduler."""
-        self._scheduler.start()
+        with self._lock:
+            if self._closed:
+                raise EngineError("service_closed", "the service is shutting down")
+            self._scheduler.start()
 
     def shutdown(self) -> None:
         """Orderly shutdown: stop the scheduler, close storage, free the lock."""
-        if self._closed:
-            return
-        self._closed = True
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        # stop publishes to all polls, then joins the scheduler. Its last
+        # deadline read may still need the service lock and open storage.
         self._scheduler.stop()
-        self._storage.close()
-        self._lockfile.release()
-        self._games.clear()
+        with self._lock:
+            self._storage.close()
+            self._games.clear()
+            self._lockfile.release()
 
     def __enter__(self) -> Self:
         self.start()
@@ -555,7 +561,7 @@ class PolytoeService:
 
         ``after`` is an exclusive cursor (0 means before the first event); a
         cursor beyond the head raises ``invalid_cursor``. When caught up on
-        an unfinished game, waits up to ``timeout`` seconds (clock time) for
+        an unfinished game, waits up to ``timeout`` monotonic seconds for
         a committed event; returns immediately at terminal state. Always a
         full page object; ``last_event_id`` is the last delivered id or the
         input cursor when the page is empty.
@@ -564,15 +570,14 @@ class PolytoeService:
         timeout = _require_int_in("timeout", timeout, 0, EVENT_TIMEOUT_MAX)
         limit = _require_int_in("limit", limit, 1, EVENT_LIMIT_MAX)
         game_id = self._normalize_game_id(game_id)
-        end_at = self.clock.now() + dt.timedelta(seconds=timeout)
-        # Monotonic elapsed budget: a backward UTC adjustment can never
-        # extend the poll beyond the requested duration (injectable for tests).
         end_mono = self._monotonic() + timeout
         while True:
-            if self._closed:
-                raise EngineError("service_closed", "the service is shutting down")
+            # Shutdown either precedes the locked check or changes this
+            # version before the poll can sleep.
             version = self._notifier.version()
             with self._lock:
+                if self._closed:
+                    raise EngineError("service_closed", "the service is shutting down")
                 game = self._load_locked(game_id)
                 if after > game.last_event_id:
                     raise EngineError(
@@ -591,14 +596,10 @@ class PolytoeService:
                 terminal = game.phase in (FINISHED, TERMINATED)
             if events or terminal or timeout == 0:
                 return page
-            if self.clock.now() >= end_at:
+            remaining_seconds = end_mono - self._monotonic()
+            if remaining_seconds <= 0:
                 return page
-            remaining = end_mono - self._monotonic()
-            if remaining <= 0:
-                return page
-            # Fake time publishes on advance; real and fake waits share the
-            # same monotonic budget so the poll never outstays its request.
-            self._notifier.wait_for_change(version, remaining)
+            self._notifier.wait_for_change(version, remaining_seconds)
 
     # ------------------------------------------------------------------
     # Scheduler entry points

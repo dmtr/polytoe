@@ -153,59 +153,139 @@ class TestDeadlineSerialization:
 
 
 class TestShutdown:
-    def test_scheduler_thread_dead_before_storage_closes(self, tmp_path):
+    def test_scheduler_thread_dead_before_storage_closes(self, tmp_path, monkeypatch):
         service = PolytoeService.open(tmp_path / "d", clock=FakeClock(T0))
+        reading = threading.Event()
+        finished = threading.Event()
+        deadline = service.earliest_deadline
+        close = service._storage.close
+
+        def last_read():
+            reading.set()
+            assert service._scheduler._stop.wait(5)
+            # Even after stop is signaled, this read needs the service lock.
+            result = deadline()
+            finished.set()
+            return result
+
+        def checked_close():
+            assert finished.is_set()
+            assert not thread.is_alive()
+            close()
+
+        service._lock = LockProbe(service._lock)
+        monkeypatch.setattr(service, "earliest_deadline", last_read)
+        monkeypatch.setattr(service._storage, "close", checked_close)
         service.start()
         thread = service._scheduler._thread
-        assert thread is not None and thread.is_alive()
+        assert thread is not None and reading.wait(5)
         service.shutdown()
-        assert not thread.is_alive()
+        with pytest.raises(EngineError) as error:
+            service.start()
+        assert error.value.code == "service_closed"
         # The lock was freed with the scheduler fully stopped.
         fresh = PolytoeService.open(tmp_path / "d", clock=FakeClock(T0))
         fresh.shutdown()
 
-    def test_shutdown_closes_outstanding_polls(self, tmp_path):
-        clock = FakeClock(T0)
-        service = PolytoeService.open(tmp_path / "d", clock=clock)
-        try:
-            game_id, _tokens = seated_and_joined(service)
-            head = service.get_summary(game_id)["last_event_id"]
-            result: dict = {}
+    @pytest.mark.parametrize("gate", ["version", "lock"])
+    def test_shutdown_before_poll_read(self, service, monkeypatch, gate):
+        game_id = fresh_waiting(service)
+        reached = threading.Event()
+        release = threading.Event()
+        version = service.notifier.version
 
-            def poll():
-                try:
-                    result["page"] = service.events_page(
-                        game_id, after=head, timeout=60
+        def before_version():
+            reached.set()
+            assert release.wait(5)
+            return version()
+
+        if gate == "version":
+            monkeypatch.setattr(service.notifier, "version", before_version)
+        else:
+            service._lock = LockProbe(service._lock, on_contention=reached.set)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                # No scheduler started: hold the RLock to force shutdown to
+                # finish before the poll can acquire it and touch storage.
+                with service._lock:
+                    poll = pool.submit(
+                        service.events_page, game_id, after=1, timeout=60
                     )
-                except EngineError as error:
-                    result["error"] = error.code
+                    assert reached.wait(5)
+                    service.shutdown()
+            finally:
+                release.set()
+            with pytest.raises(EngineError) as error:
+                poll.result(timeout=5)
+            assert error.value.code == "service_closed"
 
-            waiter = threading.Thread(target=poll)
-            waiter.start()
-            time.sleep(0.05)
-            service.shutdown()
-            service.notify_commit()  # wake any straggler waiter
-            waiter.join(10)
-            assert result.get("error") == "service_closed"
-            assert "page" not in result
-        finally:
-            service.shutdown()
+    def test_shutdown_waits_for_in_flight_poll_read(self, service, monkeypatch):
+        game_id = fresh_waiting(service)
+        service._games.clear()  # force an actual SQLite read
+        reading = threading.Event()
+        closing = threading.Event()
+        game_row = service._storage.game_row
 
-    def test_publish_storm_cannot_break_orderly_shutdown(self, tmp_path):
-        service = PolytoeService.open(tmp_path / "d", clock=FakeClock(T0))
+        def read_row(game_id):
+            reading.set()
+            assert closing.wait(5)
+            return game_row(game_id)
+
+        service._lock = LockProbe(service._lock, on_contention=closing.set)
+        monkeypatch.setattr(service._storage, "game_row", read_row)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            poll = pool.submit(service.events_page, game_id)
+            assert reading.wait(5)
+            service.shutdown()
+            assert poll.result(timeout=5)["last_event_id"] == 1
+
+    def test_shutdown_closes_outstanding_polls(self, service, monkeypatch):
+        game_id = fresh_waiting(service)
+        waiting = set()
+        both_waiting = threading.Event()
+        condition = service.notifier._cond
+        wait = condition.wait
+
+        def observed_wait(timeout):
+            # Still holding the condition: publish cannot race ahead of wait.
+            waiting.add(threading.get_ident())
+            if len(waiting) == 2:
+                both_waiting.set()
+            assert wait(min(timeout, 5)), "shutdown did not wake the poll"
+            return True
+
+        monkeypatch.setattr(condition, "wait", observed_wait)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            polls = [
+                pool.submit(service.events_page, game_id, after=1, timeout=60)
+                for _ in range(2)
+            ]
+            assert both_waiting.wait(5)
+            service.shutdown()
+            for poll in polls:
+                with pytest.raises(EngineError) as error:
+                    poll.result(timeout=5)
+                assert error.value.code == "service_closed"
+
+    def test_publish_storm_cannot_break_orderly_shutdown(self, service):
         service.start()
         stop = threading.Event()
+        published = threading.Event()
 
         def spam():
-            while not stop.is_set():
+            for _ in range(10_000):
+                if stop.is_set():
+                    break
                 service.notify_commit()
+                published.set()
 
-        spammer = threading.Thread(target=spam)
-        spammer.start()
-        time.sleep(0.05)
-        service.shutdown()
-        stop.set()
-        spammer.join()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            spammer = pool.submit(spam)
+            assert published.wait(5)
+            service.shutdown()
+            stop.set()
+            spammer.result(timeout=5)
         thread = service._scheduler._thread
         assert thread is None or not thread.is_alive()
 
@@ -711,6 +791,37 @@ class TestCrashSafety:
 
 
 class TestPollBudget:
+    @pytest.mark.parametrize("days", [-1, 1])
+    def test_utc_adjustment_does_not_change_poll_budget(
+        self, tmp_path, monkeypatch, days
+    ):
+        clock = FakeClock(T0, monotonic=lambda: 100.0)
+        service = PolytoeService.open(tmp_path / "d", clock=clock)
+        waits = []
+        wait = service.notifier.wait_for_change
+
+        def change_time(since, timeout):
+            waits.append(timeout)
+            if len(waits) == 1:
+                clock.set(T0 + dt.timedelta(days=days))
+            elif len(waits) == 2:
+                clock.advance(4)
+            else:
+                assert len(waits) == 3
+                clock.advance(6)
+            # The clock published between the page read and the actual wait.
+            assert wait(since, 0) > since
+            return service.notifier.version()
+
+        try:
+            game_id = fresh_waiting(service)
+            monkeypatch.setattr(service.notifier, "wait_for_change", change_time)
+            page = service.events_page(game_id, after=1, timeout=10)
+            assert waits == [10, 10, 6]
+            assert page == {"events": [], "last_event_id": 1, "has_more": False}
+        finally:
+            service.shutdown()
+
     def test_fake_clock_poll_is_bounded_by_the_monotonic_budget(self, tmp_path):
         service = PolytoeService.open(tmp_path / "d", clock=FakeClock(T0))
         try:

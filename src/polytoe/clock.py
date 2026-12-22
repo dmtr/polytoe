@@ -5,17 +5,17 @@ timezone-aware ``now`` per decision. The service samples one shared clock per
 request and scheduler wake, so a single logical time drives deadlines, settle
 decisions and persisted timestamps.
 
-``SystemClock`` reads the machine clock (UTC). ``FakeClock`` is the
-deterministic test clock: time changes only through ``advance``/``set`` and it
-notifies registered listeners, so long polls and the scheduler observe fake
-time passing without real sleeps. ``SystemClock`` accepts listeners for
-interface parity but never fires them (its waits use real timeouts).
+UTC drives game deadlines; monotonic seconds drive poll budgets. ``FakeClock``
+changes UTC only through ``advance``/``set`` and notifies registered listeners
+so polls and the scheduler observe changes without real sleeps. ``SystemClock``
+accepts listeners for interface parity but never fires them.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import threading
+import time
 from collections.abc import Callable
 from typing import Protocol
 
@@ -27,6 +27,8 @@ class Clock(Protocol):
 
     def now(self) -> dt.datetime: ...
 
+    def monotonic(self) -> float: ...
+
     def add_listener(self, listener: Callable[[], None]) -> None: ...
 
 
@@ -36,20 +38,29 @@ class SystemClock:
     def now(self) -> dt.datetime:
         return dt.datetime.now(dt.UTC)
 
+    def monotonic(self) -> float:
+        return time.monotonic()
+
     def add_listener(self, listener: Callable[[], None]) -> None:
         """Accepted for interface parity; real time needs no listener."""
 
 
 class FakeClock:
-    """Deterministic clock advanced only by the test.
+    """Test clock with independent UTC adjustments and elapsed time.
 
+    Poll budgets still run in real time by default, even with frozen UTC.
+    Pass a constant monotonic source to drive elapsed time only via advance.
     Listeners fire after every time change so the service's commit notifier
     wakes blocked waits and the scheduler when fake time moves past a
     deadline; they must not call back into the clock.
     """
 
-    def __init__(self, start: dt.datetime) -> None:
+    def __init__(
+        self, start: dt.datetime, *, monotonic: Callable[[], float] = time.monotonic
+    ) -> None:
         self._now = as_utc(start)
+        self._monotonic = monotonic
+        self._elapsed = 0.0
         self._listeners: list[Callable[[], None]] = []
         self._lock = threading.Lock()
 
@@ -57,8 +68,12 @@ class FakeClock:
         with self._lock:
             return self._now
 
+    def monotonic(self) -> float:
+        with self._lock:
+            return self._monotonic() + self._elapsed
+
     def set(self, when: dt.datetime) -> None:
-        """Move time to an absolute instant."""
+        """Adjust UTC without consuming any poll budget."""
         with self._lock:
             self._now = as_utc(when)
             self._notify()
@@ -69,6 +84,7 @@ class FakeClock:
             if isinstance(delta, (int, float)) and not isinstance(delta, bool):
                 delta = dt.timedelta(seconds=delta)
             self._now += delta
+            self._elapsed += max(0.0, delta.total_seconds())
             self._notify()
 
     def add_listener(self, listener: Callable[[], None]) -> None:
