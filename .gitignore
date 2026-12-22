@@ -1,0 +1,11 @@
+.venv/
+.ruff_cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+dist/
+.polytoe/
+experiment-*/
+*.sqlite*
+*.db*
+admin.token
