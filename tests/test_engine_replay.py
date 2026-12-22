@@ -56,6 +56,19 @@ def assert_same_projection(game, replayed):
     assert replayed.outcome == game.outcome
 
 
+def test_events_after_limit_bounds_the_copy():
+    game = started()
+    game.join("A", T0)  # already joined: idempotent
+    game.move("A", 1, 0, 0, T0)
+    assert len(game._events) >= 5
+    page = game.events_after(0, limit=2)
+    assert [event["id"] for event in page] == [1, 2]
+    assert game.events_after(1, limit=0) == []
+    with pytest.raises(EngineError) as info:
+        game.events_after(0, limit=-1)
+    assert info.value.code == "invalid_request"
+
+
 def replay(game):
     return Game.from_events(game.events)
 

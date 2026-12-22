@@ -704,16 +704,25 @@ class Game:
         """
         return [_detach(event) for event in self._events]
 
-    def events_after(self, cursor: int) -> list[dict[str, Any]]:
+    def events_after(
+        self, cursor: int, *, limit: int | None = None
+    ) -> list[dict[str, Any]]:
         """Detached events with ids greater than ``cursor`` (0 → full stream).
 
-        Ids are consecutive from 1, so this copies only the requested suffix —
-        the efficient incremental access for persistence. Use it for the
-        timeout-before-rejection case: a rejected action that first settled a
-        due deadline commits timeout events past the caller's cursor without
-        returning them; re-read since the cursor and persist the result.
+        Ids are consecutive from 1, so this copies only the requested suffix
+        (at most ``limit`` records) — the efficient incremental access for
+        persistence and cursor paging. Use it for the timeout-before-rejection
+        case: a rejected action that first settled a due deadline commits
+        timeout events past the caller's cursor without returning them;
+        re-read since the cursor and persist what it returns.
         """
         cursor = _require_int(cursor, "cursor")
         if cursor < 0:
             raise EngineError("invalid_request", "cursor must be nonnegative")
-        return [_detach(event) for event in self._events[cursor:]]
+        events = self._events[cursor:]
+        if limit is not None:
+            limit = _require_int(limit, "limit")
+            if limit < 0:
+                raise EngineError("invalid_request", "limit must be nonnegative")
+            events = events[:limit]
+        return [_detach(event) for event in events]

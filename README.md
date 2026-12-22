@@ -7,8 +7,13 @@ finished matches. Independent of any agent framework.
 **Implementation in progress.** Gate 1 is done: uv package scaffold, strict
 nine-setting typed config, a pure deterministic rules engine with the
 append-only event stream and replay fold, and a CLI that parses the options
-below (it exits with a notice until the listeners are wired in gate 3). No
-HTTP server, durable storage or browser UI yet. Start with
+below (it exits with a notice until the listeners are wired in gate 3).
+Gate 2 is done: the durable single-writer service over SQLite WAL storage
+with one process lock per data directory, an owner-only admin token file,
+one-time seat invitations kept only as verifiers, atomic events and
+projections in one transaction, restart-pause-before-serving, a
+post-commit notification primitive and an injectable-clock scheduler. No
+HTTP server or browser UI yet. Start with
 [design and rules](DESIGN.md), [HTTP contract](API.md),
 [browser behavior](UI.md), [delivery plan](PLAN.md) and [conventions](AGENTS.md).
 The named game decisions are the target. Wire spellings, operational bounds
