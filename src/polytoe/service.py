@@ -57,6 +57,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any, Self
 
@@ -649,7 +650,7 @@ class PolytoeService:
                     continue
                 game = self._load_locked(row["game_id"])
                 self._act_locked(
-                    game, lambda now: game.pause(now, "restart"), settle=False
+                    game, partial(game.pause, reason="restart"), settle=False
                 )
 
     def _normalize_game_id(self, game_id: Any) -> str:
