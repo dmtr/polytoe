@@ -39,7 +39,7 @@ terminated), players_joined, max_players, move_count, max_moves, turn,
 current_player, turn_started_at, turn_deadline, last_event_id. Turn zero before
 start. Current player null outside active/paused, deadline null unless active.
 Turn start null before play; on resume use fresh start time. Config contains
-all eight public settings in DESIGN.md. Players are ordered by letter with
+all nine public settings in DESIGN.md. Players are ordered by letter with
 letter, joined, eliminated, consecutive_timeouts, moves, messages, longest_line.
 Result null until terminal, then {reason,winner,lines}; reason line, elimination,
 move_limit, board_full or admin. Winner letter or null; lines array of
@@ -79,7 +79,7 @@ at terminal state. Always return 200 even if empty:
 ```json
 {
   "events":[
-    {"id":11,"at":"2026-01-01T12:01:03Z","type":"chat","player":"B","message":"Hello"}
+    {"id":11,"at":"2026-01-01T12:01:03Z","type":"chat","turn":3,"player":"B","message":"Hello"}
   ],
   "last_event_id":11,
   "has_more":false
