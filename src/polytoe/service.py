@@ -168,19 +168,27 @@ class Scheduler:
         self._thread = thread
         thread.start()
 
-    def stop(self, timeout: float = 10.0) -> None:
+    def stop(self) -> None:
+        # Publish the stop wakeup, then join until the thread has really
+        # exited: storage must never be closed under a live scheduler.
         self._stop.set()
         self._service.notify_commit()
         thread = self._thread
         if thread is not None:
-            thread.join(timeout)
+            thread.join()
             self._thread = None
 
     def _run(self) -> None:
         service = self._service
         clock = service.clock
         while not self._stop.is_set():
+            # Snapshot the version before checking the stop flag: a stop
+            # that publishes between the snapshot and the flag check leaves
+            # the version already bumped, so the flag check catches it and
+            # no stop wakeup can ever be lost.
             version = service.notifier.version()
+            if self._stop.is_set():
+                return
             deadline = service.earliest_deadline()
             if deadline is None:
                 # Nothing due: block until a commit creates a deadline or stop.
@@ -260,6 +268,8 @@ class PolytoeService:
         self._games: dict[str, Game] = {}
         self._persisted: dict[str, int] = {}
         self._closed = False
+        # Injectable elapsed-time source for long-poll budgets (tests).
+        self._monotonic: Callable[[], float] = time.monotonic
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -284,16 +294,21 @@ class PolytoeService:
         data_dir.mkdir(parents=True, exist_ok=True)
         lockfile = ProcessLock(data_dir / "polytoe.lock")
         lockfile.acquire()
+        storage: Storage | None = None
         try:
             storage = Storage.open(data_dir, before_commit=before_commit)
+            clock = clock if clock is not None else SystemClock()
+            admin_token = ensure_admin_token(data_dir / "admin_token")
+            service = cls(data_dir, storage, clock, lockfile, admin_token)
+            clock.add_listener(service._notifier.publish)
+            service._restart_pause()
         except BaseException:
+            # Failed startup (storage, admin token, restart pause) never
+            # leaves the process lock or the database connection behind.
+            if storage is not None:
+                storage.close()
             lockfile.release()
             raise
-        clock = clock if clock is not None else SystemClock()
-        admin_token = ensure_admin_token(data_dir / "admin_token")
-        service = cls(data_dir, storage, clock, lockfile, admin_token)
-        clock.add_listener(service._notifier.publish)
-        service._restart_pause()
         return service
 
     def start(self) -> None:
@@ -389,9 +404,14 @@ class PolytoeService:
             return view
 
     def pause(self, game_id: str | uuid.UUID) -> dict[str, Any]:
-        """Admin pause of active play (no misses accrue)."""
+        """Admin pause of active play (no misses accrue).
+
+        Timeout-first: a due deadline settles (and commits) before the pause
+        decision, even when the pause itself is then rejected.
+        """
         with self._lock:
             game = self._load_locked(self._normalize_game_id(game_id))
+            self._settle_if_due_locked(game)
             self._act_locked(game, lambda g: g.pause(self.clock.now()))
             return game.summary()
 
@@ -403,9 +423,10 @@ class PolytoeService:
             return game.summary()
 
     def terminate(self, game_id: str | uuid.UUID) -> dict[str, Any]:
-        """Admin termination of any unfinished game."""
+        """Admin termination of any unfinished game (after any due timeout)."""
         with self._lock:
             game = self._load_locked(self._normalize_game_id(game_id))
+            self._settle_if_due_locked(game)
             self._act_locked(game, lambda g: g.terminate(self.clock.now()))
             return game.summary()
 
@@ -448,8 +469,10 @@ class PolytoeService:
             self._settle_if_due_locked(game)
             now = self.clock.now()
             events = self._act_locked(game, lambda g: g.move(letter, turn, x, y, now))
-        move_event = next(e for e in events if e["type"] == "move")
-        return {"move": move_event, "last_event_id": game.last_event_id}
+            move_event = next(e for e in events if e["type"] == "move")
+            # Built under the lock: a later writer that rolls back can never
+            # leak its cursor into this committed response (API.md).
+            return {"move": move_event, "last_event_id": game.last_event_id}
 
     def send_chat(
         self, game_id: str | uuid.UUID, token: str, message: Any
@@ -465,12 +488,13 @@ class PolytoeService:
             self._settle_if_due_locked(game)
             now = self.clock.now()
             events = self._act_locked(game, lambda g: g.chat(letter, message, now))
-        chat_event = next(e for e in events if e["type"] == "chat")
-        return {
-            "chat": chat_event,
-            "chat_messages_remaining": game.seats[letter].chat_messages_remaining,
-            "last_event_id": game.last_event_id,
-        }
+            chat_event = next(e for e in events if e["type"] == "chat")
+            # Built under the lock, like the move response.
+            return {
+                "chat": chat_event,
+                "chat_messages_remaining": game.seats[letter].chat_messages_remaining,
+                "last_event_id": game.last_event_id,
+            }
 
     # ------------------------------------------------------------------
     # Public snapshot reads
@@ -511,11 +535,13 @@ class PolytoeService:
             return game.board_view()
 
     def get_me(self, game_id: str | uuid.UUID, token: str) -> dict[str, Any]:
-        """GET G/me: PlayerState for the credential's seat."""
+        """GET G/me: PlayerState for the credential's joined seat (API.md)."""
         with self._lock:
             letter, game_id = self._resolve_seat(game_id, token)
             game = self._load_locked(game_id)
             self._settle_if_due_locked(game)
+            if not game.seats[letter].joined:
+                raise EngineError("not_joined", "this seat has not joined the game")
             return game.player_state(letter)
 
     # ------------------------------------------------------------------
@@ -544,7 +570,12 @@ class PolytoeService:
         limit = _require_int_in("limit", limit, 1, EVENT_LIMIT_MAX)
         game_id = self._normalize_game_id(game_id)
         end_at = self.clock.now() + dt.timedelta(seconds=timeout)
+        # Monotonic elapsed budget: a backward UTC adjustment can never
+        # extend the poll beyond the requested duration (injectable for tests).
+        end_mono = self._monotonic() + timeout
         while True:
+            if self._closed:
+                raise EngineError("service_closed", "the service is shutting down")
             version = self._notifier.version()
             with self._lock:
                 game = self._load_locked(game_id)
@@ -567,12 +598,12 @@ class PolytoeService:
                 return page
             if self.clock.now() >= end_at:
                 return page
-            if isinstance(self.clock, FakeClock):
-                # Fake time publishes on advance; block until it moves.
-                self._notifier.wait_for_change(version, None)
-            else:
-                cap = max(0.0, (end_at - self.clock.now()).total_seconds())
-                self._notifier.wait_for_change(version, cap)
+            remaining = end_mono - self._monotonic()
+            if remaining <= 0:
+                return page
+            # Fake time publishes on advance; real and fake waits share the
+            # same monotonic budget so the poll never outstays its request.
+            self._notifier.wait_for_change(version, remaining)
 
     # ------------------------------------------------------------------
     # Scheduler entry points
@@ -583,9 +614,14 @@ class PolytoeService:
         self._notifier.publish()
 
     def earliest_deadline(self) -> dt.datetime | None:
-        """Earliest running turn deadline across active games."""
-        text = self._storage.earliest_deadline()
-        return eng.parse_ts(text) if text is not None else None
+        """Earliest running turn deadline, serialized with every write.
+
+        The read happens under the service lock so it can never observe a
+        deadline written by a transaction that later rolls back.
+        """
+        with self._lock:
+            text = self._storage.earliest_deadline()
+            return eng.parse_ts(text) if text is not None else None
 
     def settle_due(self) -> int:
         """Settle every active deadline due at the clock's now.
@@ -674,6 +710,10 @@ class PolytoeService:
         """Replay parity: the fold must equal the persisted projection."""
         game_id = str(game.game_id)
         problems: list[str] = []
+        if row["config_json"] != dumps(game.config.to_dict()):
+            problems.append("config mismatch")
+        if eng.parse_ts(row["created_at"]) != game.created_at:
+            problems.append("created_at mismatch")
         if row["last_event_id"] != game.last_event_id:
             problems.append(
                 f"last_event_id {row['last_event_id']} != fold {game.last_event_id}"
@@ -722,8 +762,17 @@ class PolytoeService:
             ):
                 if seat_row[field] != getattr(seat, field):
                     problems.append(f"seat {letter} {field} mismatch")
-        if self._storage.count_marks(game_id) != len(game.marks):
-            problems.append("mark count mismatch")
+        folded_marks = sorted(
+            (e["x"], e["y"], e["player"], e["turn"], e["move_count"])
+            for e in game.events_after(0)
+            if e["type"] == "move"
+        )
+        stored_marks = sorted(
+            (r["x"], r["y"], r["seat"], r["turn"], r["move_number"])
+            for r in self._storage.mark_rows(game_id)
+        )
+        if stored_marks != folded_marks:
+            problems.append("marks mismatch")
         if problems:
             raise RuntimeError(
                 f"projection mismatch for game {game_id}: " + "; ".join(problems)
@@ -732,45 +781,66 @@ class PolytoeService:
     def _act_locked(
         self, game: Game, call: Callable[[Game], list[dict[str, Any]]]
     ) -> list[dict[str, Any]]:
-        """Run one engine decision under the write lock and persist it.
+        """Run one engine decision inside the write transaction and persist.
 
-        Timeout-before-rejection: engine decisions settle a due deadline
-        first and can raise after committing settle events into the log;
-        those events are persisted and published even when the caller sees
-        the ``EngineError``.
+        The authoritative game/deadline check happens inside ``BEGIN
+        IMMEDIATE``: ``call`` settles a due deadline first and can raise
+        after folding settle events into the log; those events are still
+        committed and published even when the caller sees the ``EngineError``
+        (timeout-before-rejection). The service lock is held throughout, so
+        no other writer can interleave with the decision.
         """
         game_id = str(game.game_id)
         cursor = self._persisted.get(game_id, 0)
         try:
-            events = call(game)
+            with self._storage.transaction():
+                events = call(game)
+                self._append_locked(game, events)
         except EngineError:
+            # The transaction rolled back before anything was written; the
+            # settle events folded into the game object still commit.
             pending = game.events_after(cursor)
             if pending:
                 self._flush_locked(game, pending)
             raise
-        self._flush_locked(game, events)
+        except BaseException:
+            # Rollback safety: evict the modified cached state so nothing
+            # serves uncommitted facts; the next access replays committed
+            # events and re-verifies the projection.
+            self._evict_locked(game_id)
+            raise
+        self._persisted[game_id] = game.last_event_id
+        self._notifier.publish()
         return events
 
+    def _append_locked(self, game: Game, events: list[dict[str, Any]]) -> None:
+        """Stage the event append and projection updates in the transaction."""
+        if not events:
+            return
+        game_id = str(game.game_id)
+        self._storage.insert_events(game_id, events)
+        self._storage.update_game_row(game)
+        self._storage.update_seat_rows(game)
+        self._storage.insert_marks(game_id, events)
+
     def _flush_locked(self, game: Game, events: list[dict[str, Any]]) -> None:
-        """Append events and update projections atomically, publish after."""
+        """Commit pending events atomically, publish only after commit."""
         if not events:
             return
         game_id = str(game.game_id)
         try:
             with self._storage.transaction():
-                self._storage.insert_events(game_id, events)
-                self._storage.update_game_row(game)
-                self._storage.update_seat_rows(game)
-                self._storage.insert_marks(game_id, events)
+                self._append_locked(game, events)
         except BaseException:
-            # Rollback safety: evict the modified cached state so nothing
-            # serves uncommitted facts; the next access replays committed
-            # events and re-verifies the projection.
-            self._games.pop(game_id, None)
-            self._persisted.pop(game_id, None)
+            self._evict_locked(game_id)
             raise
         self._persisted[game_id] = game.last_event_id
         self._notifier.publish()
+
+    def _evict_locked(self, game_id: str) -> None:
+        """Drop modified cached state; recover from committed facts only."""
+        self._games.pop(game_id, None)
+        self._persisted.pop(game_id, None)
 
     def _settle_if_due_locked(self, game: Game) -> None:
         """Settle a due deadline before serving this request."""
@@ -785,7 +855,8 @@ class PolytoeService:
         config = json.loads(row["config_json"])
         return {
             "game_id": row["game_id"],
-            "created_at": row["created_at"],
+            # Reformat the fixed-width storage value to the public view format.
+            "created_at": format_ts(eng.parse_ts(row["created_at"])),
             "status": row["phase"],
             "players_joined": row["players_joined"],
             "max_players": config["max_players"],

@@ -719,10 +719,12 @@ class Game:
         cursor = _require_int(cursor, "cursor")
         if cursor < 0:
             raise EngineError("invalid_request", "cursor must be nonnegative")
-        events = self._events[cursor:]
-        if limit is not None:
+        if limit is None:
+            events = self._events[cursor:]
+        else:
             limit = _require_int(limit, "limit")
             if limit < 0:
                 raise EngineError("invalid_request", "limit must be nonnegative")
-            events = events[:limit]
+            # Slice the window directly: never copy the unread tail first.
+            events = self._events[cursor : cursor + limit]
         return [_detach(event) for event in events]

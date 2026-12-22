@@ -15,6 +15,8 @@ import os
 import secrets
 from pathlib import Path
 
+from .errors import EngineError
+
 
 def new_token() -> str:
     """Fresh random bearer credential (URL-safe, 256 bits)."""
@@ -32,11 +34,37 @@ def tokens_equal(a: str, b: str) -> bool:
 
 
 def ensure_admin_token(path: Path) -> str:
-    """Load the admin token, creating a fresh owner-only file when absent."""
+    """Load the admin token; create a fresh owner-only file when absent.
+
+    Fails closed: an existing credential file is accepted only when it is
+    owner-only (mode 600) and holds exactly one nonempty token, so a
+    crash-truncated file can never authorize an empty bearer. New files
+    are published atomically (write a sibling temp file, fsync, rename):
+    a crash at any point leaves either no file or a complete one.
+    """
     if path.exists():
-        return path.read_text(encoding="utf-8").strip()
+        token = path.read_text(encoding="utf-8").strip()
+        if not token or len(token.split()) != 1:
+            raise EngineError(
+                "invalid_credential",
+                "admin token file is empty or malformed",
+            )
+        if (path.stat().st_mode & 0o777) != 0o600:
+            raise EngineError(
+                "invalid_credential",
+                "admin token file must be owner-only (mode 600)",
+            )
+        return token
     token = new_token()
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(token + "\n")
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(token + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return token

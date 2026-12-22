@@ -178,6 +178,7 @@ class TestMoves:
         with pytest.raises(EngineError) as info:
             service.move(second_id, first_tokens["A"], 1, 0, 0)
         assert info.value.code == "wrong_game"
+        service.join(second_tokens["A"])
         me = service.get_me(second_id, second_tokens["A"])
         assert me["letter"] == "A"
         with pytest.raises(EngineError) as info:

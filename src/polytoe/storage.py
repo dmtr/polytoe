@@ -1,10 +1,16 @@
 """SQLite WAL persistence: events, projections and cursor reads (DESIGN.md).
 
 Schema per DESIGN.md: games, seats (verifier plus private label), marks and
-the append-only events log, foreign keys on, one unfinished game enforced by
-a partial unique index over (waiting, active, paused). Events are the replay
-authority; the per-game projection rows are updated in the same transaction
-as new events, so no action scans history and readers see atomic snapshots.
+the append-only events log, foreign keys on. One unfinished game at a time
+(across waiting, active and paused) is enforced by a unique partial index on
+a constant expression; one mark per game cell, and per game and turn, by
+the marks table keys. Events are the replay authority; the per-game
+projection rows are updated in the same transaction as new events, so no
+action scans history and readers see atomic snapshots.
+
+An existing database is migrated on reopen: superseded non-unique or
+per-phase indexes are replaced with the intended unique ones, and stored
+``created_at`` values are rewritten to the fixed-width form.
 
 One connection is shared by all service threads and serialized by a reentrant
 lock: the service is the single writer. Writes run inside explicit
@@ -15,6 +21,7 @@ crash failures at the last moment.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import sqlite3
 import threading
@@ -43,8 +50,6 @@ CREATE TABLE IF NOT EXISTS games (
   outcome_json TEXT,
   last_event_id INTEGER NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS games_one_unfinished
-  ON games (phase) WHERE phase IN ('waiting', 'active', 'paused');
 CREATE TABLE IF NOT EXISTS seats (
   game_id TEXT NOT NULL REFERENCES games (game_id),
   letter TEXT NOT NULL,
@@ -69,7 +74,12 @@ CREATE TABLE IF NOT EXISTS marks (
   move_number INTEGER NOT NULL,
   PRIMARY KEY (game_id, x, y)
 );
-CREATE INDEX IF NOT EXISTS marks_by_turn ON marks (game_id, turn);
+DROP INDEX IF EXISTS games_one_unfinished;
+CREATE UNIQUE INDEX IF NOT EXISTS games_one_unfinished
+  ON games ((+ 'unfinished')) WHERE phase IN ('waiting', 'active', 'paused');
+DROP INDEX IF EXISTS marks_by_turn;
+CREATE UNIQUE INDEX IF NOT EXISTS marks_by_turn ON marks (game_id, turn);
+CREATE INDEX IF NOT EXISTS seats_by_verifier ON seats (verifier);
 CREATE TABLE IF NOT EXISTS events (
   game_id TEXT NOT NULL REFERENCES games (game_id),
   id INTEGER NOT NULL,
@@ -112,6 +122,18 @@ def dumps(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"))
 
 
+def storage_ts(at: dt.datetime) -> str:
+    """Fixed-width stored timestamp: always six fractional digits.
+
+    Text ordering must equal time ordering (the public listing sorts
+    ``created_at`` text), so a whole-second time may not collide with a
+    fractional one; the public view format is unchanged (``format_ts``).
+    """
+    return (
+        at.astimezone(dt.UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    )
+
+
 def loads(text: str) -> Any:
     return json.loads(text)
 
@@ -143,7 +165,25 @@ class Storage:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.executescript(SCHEMA)
+        cls._migrate_created_at(conn)
         return cls(conn, before_commit=before_commit)
+
+    @staticmethod
+    def _migrate_created_at(conn: sqlite3.Connection) -> None:
+        """ "Rewrite older whole-second ``created_at`` values to fixed width.
+
+        Databases written before the fixed-width form must sort correctly
+        after reopen; ``format_ts`` omits zero fractions, so a whole-second
+        value would sort inconsistently next to the new six-digit form.
+        """
+        rows = conn.execute("SELECT game_id, created_at FROM games").fetchall()
+        for row in rows:
+            fixed = storage_ts(dt.datetime.fromisoformat(row["created_at"]))
+            if fixed != row["created_at"]:
+                conn.execute(
+                    "UPDATE games SET created_at = ? WHERE game_id = ?",
+                    (fixed, row["game_id"]),
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -190,7 +230,7 @@ class Storage:
                 game_id,
                 dumps(game.config.to_dict()),
                 name,
-                format_ts(game.created_at),  # type: ignore[arg-type]
+                storage_ts(game.created_at),  # type: ignore[arg-type]
                 game.phase,
                 game.turn,
                 game.current_player,
@@ -309,6 +349,16 @@ class Storage:
             self._conn.execute(
                 "SELECT COUNT(*) FROM marks WHERE game_id = ?", (game_id,)
             ).fetchone()[0]
+        )
+
+    def mark_rows(self, game_id: str) -> list[sqlite3.Row]:
+        """ "Stored marks for replay parity verification (id order)."""
+        return list(
+            self._conn.execute(
+                "SELECT x, y, seat, turn, move_number FROM marks "
+                "WHERE game_id = ? ORDER BY x, y",
+                (game_id,),
+            )
         )
 
     def find_seat_by_verifier(self, verifier: str) -> tuple[str, str] | None:
