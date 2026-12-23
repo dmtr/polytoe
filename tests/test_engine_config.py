@@ -72,7 +72,8 @@ class TestStrictness:
         with pytest.raises(EngineError) as err:
             GameConfig.parse({"max_players": 3, "extra": 1})
         assert err.value.code == "invalid_config"
-        assert "extra" in err.value.message
+        assert "extra" not in err.value.message
+        assert err.value.details == {}
 
     def test_rejects_non_mapping(self):
         for bad in (None, [1], "config", 5):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 
 import pytest
@@ -46,12 +47,26 @@ class TestCreateGame:
         with pytest.raises(EngineError) as info:
             service.create_game(config={"max_players": 2})
         assert info.value.code == "invalid_config"
+        assert info.value.details["field"] == "max_players"
         assert service.create_game()  # nothing was left behind
 
     def test_unknown_config_field_rejected(self, service):
         with pytest.raises(EngineError) as info:
             service.create_game(config={"strategy": "hug_left"})
         assert info.value.code == "invalid_config"
+
+    def test_unknown_config_key_error_is_utf8_safe(self, service):
+        config = json.loads(r'{"\ud800": 1}')
+        with pytest.raises(EngineError) as info:
+            service.create_game(config=config)
+        body = info.value.to_dict()
+        encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        assert json.loads(encoded) == {
+            "error": "invalid_config",
+            "message": "unsupported config field",
+        }
+        assert service.list_games()["games"] == []
+        assert service.create_game()["game"]["status"] == "waiting"
 
     def test_one_unfinished_game_at_a_time(self, service):
         game_id, _ = make(service)

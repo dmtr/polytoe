@@ -75,13 +75,8 @@ class GameConfig:
         """Validate a raw config mapping (defaults for omitted keys)."""
         if not isinstance(data, Mapping):
             raise EngineError("invalid_config", "config must be an object")
-        unknown = sorted(set(data) - set(FIELD_NAMES))
-        if unknown:
-            raise EngineError(
-                "invalid_config",
-                f"unsupported config field(s): {', '.join(unknown)}",
-                field=unknown[0],
-            )
+        if any(key not in FIELD_NAMES for key in data):
+            raise EngineError("invalid_config", "unsupported config field")
         values = dict(DEFAULTS)
         for name in FIELD_NAMES:
             if name in data:
