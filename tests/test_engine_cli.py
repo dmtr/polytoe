@@ -1,6 +1,8 @@
-"""CLI tests: documented README options parse; no pretend server yet."""
+"""CLI tests: documented README options parse; fail closed on bind errors."""
 
 from __future__ import annotations
+
+import socket
 
 import pytest
 
@@ -65,8 +67,22 @@ class TestParser:
 
 
 class TestMain:
-    def test_reports_missing_server_and_exits_nonzero(self, capsys):
-        assert main(["--data-dir", "./experiment-1"]) == 1
+    def test_reports_bind_failure_and_exits_nonzero(self, capsys, tmp_path):
+        with socket.create_server(("127.0.0.1", 0)) as busy:
+            assert (
+                main(
+                    [
+                        "--data-dir",
+                        str(tmp_path),
+                        "--port",
+                        "0",
+                        "--admin-port",
+                        str(busy.getsockname()[1]),
+                    ]
+                )
+                == 1
+            )
         err = capsys.readouterr().err
-        assert "not implemented" in err
+        assert "listener" in err
         assert "polytoe" in err
+        assert not list(tmp_path.iterdir())

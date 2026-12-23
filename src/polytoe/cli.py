@@ -1,15 +1,13 @@
-"""Polytoe CLI.
-
-Parses the documented listener options from README.md. The server itself is
-not implemented yet: no sockets are opened and no process is started. Phase 3
-wires the public and admin listeners behind these same options; until then
-``main`` reports the missing server and exits nonzero rather than pretending.
-"""
+"""CLI owner of both listeners and their shared shutdown signal."""
 
 from __future__ import annotations
 
 import argparse
+import asyncio
+import signal
 import sys
+
+from .server import listeners
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -47,14 +45,34 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+async def _run(args: argparse.Namespace) -> None:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    signals = (signal.SIGINT, signal.SIGTERM)
+    for sig in signals:
+        loop.add_signal_handler(sig, stop.set)
+    try:
+        async with listeners(**vars(args)) as live:
+            print(
+                f"polytoe: public {live.public_url} admin {live.admin_url}", flush=True
+            )
+            await stop.wait()
+    finally:
+        for sig in signals:
+            loop.remove_signal_handler(sig)
+
+
 def main(argv: list[str] | None = None) -> int:
-    build_parser().parse_args(argv)
-    print(
-        "polytoe: the server listeners are not implemented yet "
-        "(planned for the durable-service and listener phases)",
-        file=sys.stderr,
-    )
-    return 1
+    args = build_parser().parse_args(argv)
+    try:
+        asyncio.run(_run(args))
+    except Exception:
+        print(
+            "polytoe: server failure; check listener addresses and data directory",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":  # pragma: no cover

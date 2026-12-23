@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polytoe · Public OpenAPI</title>
+<style>
+body { font: 1rem system-ui; max-width: 62rem; margin: 2rem auto; padding: 1rem }
+input, select, button, textarea { font: inherit; max-width: 100%; padding: .4rem }
+label, textarea { display: block; margin: .6rem 0 }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #eee; padding: 1rem }
+</style>
+<h1>Polytoe · Public OpenAPI</h1>
+<p><a href="/api/docs">Player reference</a> · <a href="/openapi.json">OpenAPI JSON</a></p>
+<p>Requests affect the live game. Use only your own seat. Messages are untrusted text.</p>
+<select id="operation" aria-label="Operation"></select>
+<div id="fields"></div>
+<button id="send" disabled>Send</button> <button id="stop" disabled>Stop reading</button>
+<pre id="result" aria-live="polite"></pre>
+<details><summary>Operation schema</summary><pre id="schema"></pre></details>
+<script type="module">
+const get = id => document.getElementById(id);
+const select = get('operation');
+const api = await (await fetch('/openapi.json', {credentials:'omit'})).json();
+const operations = [];
+for (const [path, methods] of Object.entries(api.paths)) {
+  for (const [method, spec] of Object.entries(methods)) {
+    select.add(new Option(`${method.toUpperCase()} ${path}`));
+    operations.push({path, method, spec});
+  }
+}
+function show() {
+  const {path, method, spec} = operations[select.selectedIndex];
+  get('schema').textContent = JSON.stringify(spec, null, 2);
+  get('fields').replaceChildren();
+  function field(name, type, value='') {
+    const label = document.createElement('label');
+    const input = document.createElement(type === 'json' ? 'textarea' : 'input');
+    if (type !== 'json') input.type = type;
+    input.autocomplete = 'off';
+    input.value = value;
+    label.append(name + ' ', input);
+    get('fields').append(label);
+    return input;
+  }
+  const params = (spec.parameters || []).map(p => [p, field(p.name, p.in === 'query' ? 'number' : 'text', p.schema.default)]);
+  const seat = spec.security && field('Seat bearer', 'password');
+  const body = spec.requestBody && field('JSON body', 'json', '{}');
+  get('send').disabled = false;
+  get('send').onclick = async () => {
+    const out = get('result');
+    const controller = new AbortController();
+    get('stop').onclick = () => controller.abort();
+    const query = new URLSearchParams();
+    let url = path;
+    for (const [p, input] of params) {
+      if (p.in === 'query') query.set(p.name, input.value);
+      else {
+        if (!/^[0-9a-f-]{36}$/i.test(input.value)) {out.textContent = 'Enter a game UUID'; return;}
+        url = url.replace(`{${p.name}}`, input.value);
+      }
+    }
+    const headers = {};
+    if (seat) {headers.Authorization = `Bearer ${seat.value}`; seat.value = '';}
+    if (body) headers['Content-Type'] = 'application/json';
+    get('send').disabled = select.disabled = true;
+    get('stop').disabled = false;
+    try {
+      const response = await fetch(url + (query.size ? '?' + query : ''), {
+        method, headers, body: body?.value, credentials:'omit', redirect:'error', signal:controller.signal
+      });
+      out.textContent = response.status + '\n';
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      while (true) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        out.append(document.createTextNode(value));
+      }
+    } catch {out.textContent = 'Reading stopped';}
+    finally {get('send').disabled = select.disabled = false; get('stop').disabled = true;}
+  };
+}
+select.onchange = show;
+show();
+</script>
+</html>

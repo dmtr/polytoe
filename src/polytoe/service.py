@@ -5,7 +5,7 @@ the SQLite WAL storage (``storage.py``), one shared injected clock, the seat
 credential verifiers and the owner-only admin token. There is no HTTP here;
 phase 3 mounts two ASGI apps directly on this module.
 
-Documented interface for the two phase-3 ASGI apps (no HTTP/browser yet):
+Documented interface for the two phase-3 ASGI apps:
 
 - **Public listener** mounts: ``list_games``, ``join`` (PUT
   /api/game/join), ``get_game`` (GET G), ``get_me`` (GET G/me),
@@ -50,6 +50,7 @@ Durability contracts implemented here:
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import fcntl
 import os
@@ -93,6 +94,7 @@ class CommitNotifier:
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._version = 0
+        self._async_waiters: set[asyncio.Future[None]] = set()
 
     def version(self) -> int:
         with self._cond:
@@ -102,6 +104,29 @@ class CommitNotifier:
         with self._cond:
             self._version += 1
             self._cond.notify_all()
+            for waiter in self._async_waiters:
+                waiter.get_loop().call_soon_threadsafe(self._wake, waiter)
+            self._async_waiters.clear()
+
+    @staticmethod
+    def _wake(waiter: asyncio.Future[None]) -> None:
+        if not waiter.done():
+            waiter.set_result(None)
+
+    async def wait_async(self, since: int, timeout: float) -> None:
+        """Same version guard, without tying up a worker thread per HTTP client."""
+        waiter = asyncio.get_running_loop().create_future()
+        with self._cond:
+            if self._version != since:
+                return
+            self._async_waiters.add(waiter)
+        try:
+            await asyncio.wait_for(waiter, timeout)
+        except TimeoutError:
+            pass
+        finally:
+            with self._cond:
+                self._async_waiters.discard(waiter)
 
     def wait_for_change(self, since: int, timeout: float | None) -> int:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -634,42 +659,47 @@ class PolytoeService:
         full page object; ``last_event_id`` is the last delivered id or the
         input cursor when the page is empty.
         """
-        after = _require_int_in("after", after, 0, None)
         timeout = _require_int_in("timeout", timeout, 0, EVENT_TIMEOUT_MAX)
-        limit = _require_int_in("limit", limit, 1, EVENT_LIMIT_MAX)
-        game_id = self._normalize_game_id(game_id)
         end_mono = self._monotonic() + timeout
         while True:
             # Shutdown either precedes the locked check or changes this
             # version before the poll can sleep.
             version = self._notifier.version()
-            with self._operation():
-                historical = self._storage.historical_events_after(
-                    game_id, after, limit
-                )
-                if historical is not None:
-                    head, events = historical
-                    _check_cursor(after, head)
-                    terminal = True
-                else:
-                    game = self._load_locked(game_id)
-                    _check_cursor(after, game.last_event_id)
-                    self._settle_if_due_locked(game)
-                    events = game.events_after(after, limit=limit)
-                    head = game.last_event_id
-                    terminal = game.phase in (FINISHED, TERMINATED)
-                cursor = events[-1]["id"] if events else after
-                page = {
-                    "events": events,
-                    "last_event_id": cursor,
-                    "has_more": cursor < head,
-                }
-            if events or terminal or timeout == 0:
+            page, terminal = self.event_batch(game_id, after=after, limit=limit)
+            if page["events"] or terminal or timeout == 0:
                 return page
             remaining_seconds = end_mono - self._monotonic()
             if remaining_seconds <= 0:
                 return page
             self._notifier.wait_for_change(version, remaining_seconds)
+
+    def event_batch(
+        self, game_id: str | uuid.UUID, *, after: int, limit: int
+    ) -> tuple[dict[str, Any], bool]:
+        """Immediate public page and terminal flag from the same bounded snapshot."""
+        after = _require_int_in("after", after, 0, None)
+        limit = _require_int_in("limit", limit, 1, EVENT_LIMIT_MAX)
+        game_id = self._normalize_game_id(game_id)
+        with self._operation():
+            historical = self._storage.historical_events_after(game_id, after, limit)
+            if historical is not None:
+                head, events = historical
+                _check_cursor(after, head)
+                terminal = True
+            else:
+                game = self._load_locked(game_id)
+                _check_cursor(after, game.last_event_id)
+                self._settle_if_due_locked(game)
+                events = game.events_after(after, limit=limit)
+                head = game.last_event_id
+                terminal = game.phase in (FINISHED, TERMINATED)
+            cursor = events[-1]["id"] if events else after
+            page = {
+                "events": events,
+                "last_event_id": cursor,
+                "has_more": cursor < head,
+            }
+            return page, terminal
 
     # ------------------------------------------------------------------
     # Scheduler entry points
