@@ -359,3 +359,70 @@ async def test_poll_disconnect_backfill_sse_resume_and_terminal(pair, clock):
         "events"
     ] == []
     assert (await public.get(path + f"/stream?after={end}")).text == ""
+
+
+async def test_commit_between_snapshot_and_async_wait_cannot_be_lost(pair, monkeypatch):
+    public, admin, service = pair
+    path, seats = await create(admin)
+    wait = service.notifier.wait_async
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def delayed_wait(version, timeout):
+        entered.set()
+        await proceed.wait()
+        await wait(version, timeout)
+
+    monkeypatch.setattr(service.notifier, "wait_async", delayed_wait)
+    async with asyncio.timeout(3):
+        pending = asyncio.create_task(public.get(path + "/events?after=1&timeout=60"))
+        await entered.wait()
+        joined = await public.put("/api/game/join", headers=seats[0])
+        proceed.set()
+        page = (await pending).json()
+    assert page["last_event_id"] == joined.json()["last_event_id"] == 2
+    assert page["events"][0]["type"] == "player_joined"
+
+
+async def test_terminal_sse_drains_multiple_bounded_pages_without_detail_load(
+    pair, monkeypatch
+):
+    public, admin, service = pair
+    path, seats = await create(admin, chat_messages_per_round=100)
+    for seat in seats:
+        await public.put("/api/game/join", headers=seat)
+    for index in range(100):
+        response = await public.post(
+            path + "/chat",
+            headers=seats[0],
+            json={"message": f"{index}\n\nid: 500\n💬"},
+        )
+        assert response.status_code == 200
+    await admin.post("/admin" + path + "/terminate")
+
+    def no_detail(*args):
+        raise AssertionError("unexpected full history load")
+
+    monkeypatch.setattr(service, "_load_locked", no_detail)
+    terminal = await public.get(path + "/stream")
+    data = [
+        json.loads(line[6:])
+        for line in terminal.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert len(data) == 107
+    assert data == (await public.get(path + "/events?limit=500")).json()["events"]
+    assert data[-1]["type"] == "game_terminated"
+    assert "\nid: 500" not in terminal.text
+
+
+async def test_storage_exception_is_not_reflected_or_logged(pair, monkeypatch, caplog):
+    public, _, service = pair
+
+    def fail(**kwargs):
+        raise RuntimeError("private diagnostic")
+
+    monkeypatch.setattr(service, "list_games", fail)
+    response = await public.get("/api/games")
+    check_error(response, 500, "internal_error")
+    assert "private diagnostic" not in response.text + caplog.text
