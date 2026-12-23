@@ -1,8 +1,9 @@
 # Working on Polytoe
 
-Specification phase. Read README.md, DESIGN.md, API.md, UI.md and PLAN.md.
-Do not infer existing software from proposed commands. Keep decisions and
-public docs synchronized; call out changed game semantics before implementation.
+Implementation through gate 5 (browser UI) is complete; gates 6-7 remain.
+Read README.md, DESIGN.md, API.md, UI.md and PLAN.md for the authoritative
+decisions. Keep decisions and public docs synchronized; call out changed game
+semantics before implementation.
 
 - Independent Python 3.11+ project with uv, FastAPI, Pydantic, Uvicorn, SQLite
   WAL. Vanilla HTML, CSS, JS modules and Canvas. No Node build, container,

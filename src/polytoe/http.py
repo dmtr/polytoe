@@ -105,6 +105,45 @@ class _Boundary:
                 await send({"type": "http.response.body", "body": b""})
 
 
+def _pages(app: FastAPI, pages: dict[str, str], assets: dict[str, str]) -> None:
+    """Serve whitelisted package-local UI pages and static assets.
+
+    ``pages`` maps a route path to a file under ``web/``; ``assets`` maps
+    ``/static/...`` paths to files. Only whitelisted names are served, so no
+    path traversal and no non-UI package files leak. The admin mapping only
+    ever exposes the login shell and its assets, which contain no secrets.
+    """
+    web = files("polytoe").joinpath("web")
+    cache: dict[str, tuple[bytes, str]] = {}
+
+    def load(relative: str, media: str) -> tuple[bytes, str]:
+        if relative not in cache:
+            cache[relative] = (web.joinpath(relative).read_bytes(), media)
+        return cache[relative]
+
+    def make_page(relative: str):
+        async def page(request: Request):
+            await _empty(request)
+            body, media = load(relative, "text/html; charset=utf-8")
+            return Response(body, media_type=media)
+
+        return page
+
+    def make_asset(relative: str, media: str):
+        async def asset(request: Request):
+            await _empty(request)
+            body, type_with_charset = load(relative, media)
+            return Response(body, media_type=type_with_charset)
+
+        return asset
+
+    for path, relative in pages.items():
+        app.get(path, include_in_schema=False)(make_page(relative))
+    for path, spec in assets.items():
+        relative, media = spec
+        app.get(path, include_in_schema=False)(make_asset(relative, media))
+
+
 def _app(authority: str | None = None) -> FastAPI:
     app = FastAPI(
         title="Polytoe" if authority is None else "Polytoe admin",
@@ -342,6 +381,30 @@ def public_app(feed: EventFeed) -> FastAPI:
             service.send_chat, game_id, token, body["message"]
         )
 
+    _pages(
+        app,
+        pages={"/": "public/index.html", "/game/{game_id}": "public/match.html"},
+        assets={
+            "/static/app.css": ("public/app.css", "text/css; charset=utf-8"),
+            "/static/js/fold.js": (
+                "public/js/fold.js",
+                "text/javascript; charset=utf-8",
+            ),
+            "/static/js/api.js": ("public/js/api.js", "text/javascript; charset=utf-8"),
+            "/static/js/board.js": (
+                "public/js/board.js",
+                "text/javascript; charset=utf-8",
+            ),
+            "/static/js/dashboard.js": (
+                "public/js/dashboard.js",
+                "text/javascript; charset=utf-8",
+            ),
+            "/static/js/match.js": (
+                "public/js/match.js",
+                "text/javascript; charset=utf-8",
+            ),
+        },
+    )
     app.include_router(_reads(feed, private=False), prefix="/api")
     return app
 
@@ -408,4 +471,25 @@ def admin_app(feed: EventFeed, authority: str) -> FastAPI:
 
     private.include_router(_reads(feed, private=True), prefix="/api")
     app.include_router(private)
+    # Only the login shell and its static assets are reachable without the
+    # admin bearer; every /admin route above requires authentication.
+    _pages(
+        app,
+        pages={"/": "admin/index.html"},
+        assets={
+            "/static/admin.css": ("admin/admin.css", "text/css; charset=utf-8"),
+            "/static/admin.js": ("admin/admin.js", "text/javascript; charset=utf-8"),
+            "/static/live.js": ("admin/live.js", "text/javascript; charset=utf-8"),
+            # The admin live view reuses the public read-only fold/board
+            # modules; the public app never serves admin assets.
+            "/static/js/fold.js": (
+                "public/js/fold.js",
+                "text/javascript; charset=utf-8",
+            ),
+            "/static/js/board.js": (
+                "public/js/board.js",
+                "text/javascript; charset=utf-8",
+            ),
+        },
+    )
     return app

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polytoe · Match</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <h1><a href="/" style="color:inherit;text-decoration:none">Polytoe</a></h1>
+  <span class="muted" id="game-id"></span>
+</header>
+<main>
+  <div id="banner" class="state-banner" hidden></div>
+  <section class="panel">
+    <div class="status-bar" id="status-bar">
+      <span id="st-dims"></span><span id="st-moves"></span><span id="st-turn"></span>
+      <span id="st-player"></span><span class="countdown" id="st-countdown"></span>
+      <span class="muted" id="st-conn"></span>
+    </div>
+    <div id="outcome" class="state-banner" hidden></div>
+    <div class="match-grid">
+      <div>
+        <div class="board-wrap" id="board-wrap">
+          <canvas id="board" tabindex="0" role="application"
+                  aria-label="Game board. Arrow keys move the inspection cell, Enter or Space inspects it."></canvas>
+          <canvas id="minimap" aria-label="Minimap"></canvas>
+        </div>
+        <div class="board-tools">
+          <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+          <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
+          <button type="button" id="fit-board">Fit board</button>
+          <button type="button" id="fit-occupied">Fit occupied</button>
+          <button type="button" id="follow" aria-pressed="false">Follow latest</button>
+        </div>
+        <div id="inspector" aria-live="polite"></div>
+        <div class="replay-controls" id="replay-controls" hidden>
+          <button type="button" id="rp-play" aria-label="Play or pause">Play</button>
+          <button type="button" id="rp-restart">Restart</button>
+          <button type="button" id="rp-prev-event" aria-label="Previous event">◂ event</button>
+          <button type="button" id="rp-next-event" aria-label="Next event">event ▸</button>
+          <button type="button" id="rp-prev-move" aria-label="Previous move">◂ move</button>
+          <button type="button" id="rp-next-move" aria-label="Next move">move ▸</button>
+          <input type="range" id="rp-slider" min="0" max="0" value="0" aria-label="Replay position">
+          <select id="rp-speed" aria-label="Replay speed">
+            <option value="0.5">0.5×</option><option value="1" selected>1×</option>
+            <option value="2">2×</option><option value="4">4×</option>
+          </select>
+          <select id="rp-timing" aria-label="Timing">
+            <option value="original">Original timing</option>
+            <option value="compressed" selected>Compressed idle gaps</option>
+          </select>
+          <button type="button" id="rp-end">End</button>
+          <span class="muted" id="rp-pos"></span>
+        </div>
+        <div id="parity" class="muted" aria-live="polite"></div>
+      </div>
+      <div>
+        <section class="panel roster" aria-label="Roster"><h2>Roster</h2><div id="roster"></div></section>
+        <section class="panel" aria-label="Chat">
+          <h2>Chat</h2>
+          <div class="chat-log" id="chat-log"></div>
+          <button type="button" id="jump-newest" hidden>Jump to newest</button>
+          <div class="event-log" id="event-log"></div>
+        </section>
+      </div>
+    </div>
+  </section>
+</main>
+<script type="module" src="/static/js/match.js"></script>
+</body>
+</html>

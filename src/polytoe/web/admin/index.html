@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polytoe · Admin</title>
+<link rel="stylesheet" href="/static/admin.css">
+</head>
+<body>
+<header class="top">
+  <h1>Polytoe · Admin</h1>
+  <span class="muted">Separate admin listener — bearer held in memory only</span>
+</header>
+<main>
+  <div id="banner" class="state-banner" hidden></div>
+
+  <section class="panel" id="login-panel">
+    <h2>Authenticate</h2>
+    <p class="muted">The admin bearer never leaves this page: no cookies, no web
+    storage, and it is only sent to this admin listener.</p>
+    <label>Admin bearer token
+      <input type="password" id="token" autocomplete="off" style="min-width: 24em">
+    </label>
+    <button type="button" id="login" class="primary">Sign in</button>
+    <span class="error-text" id="login-error"></span>
+  </section>
+
+  <div id="admin-body" hidden>
+    <section class="panel" id="current-panel">
+      <h2>Current game</h2>
+      <div id="current"><p class="muted">Loading…</p></div>
+      <div class="controls">
+        <button type="button" id="btn-pause">Pause</button>
+        <button type="button" id="btn-resume">Resume</button>
+        <button type="button" id="btn-terminate" class="danger">Terminate</button>
+      </div>
+      <p class="muted" id="pause-note"></p>
+    </section>
+
+    <section class="panel" id="live-panel" hidden>
+      <h2>Live match view</h2>
+      <div class="status-bar" id="live-status-bar">
+        <span id="live-status"></span>
+        <span class="muted" id="live-conn"></span>
+      </div>
+      <div id="live-outcome" class="state-banner" hidden></div>
+      <div class="board-wrap" id="live-board-wrap">
+        <canvas id="live-board" tabindex="0" role="application"
+                aria-label="Game board, admin live view. Arrow keys move the inspection cell, Enter or Space inspects it."></canvas>
+        <canvas id="live-minimap" aria-label="Minimap"></canvas>
+      </div>
+      <div id="live-inspector" aria-live="polite"></div>
+      <div class="admin-match-grid">
+        <section class="panel roster" aria-label="Roster"><h3>Roster (private labels)</h3><div id="live-roster"></div></section>
+        <section class="panel" aria-label="Chat"><h3>Public chat</h3><div class="chat-log" id="live-chat"></div></section>
+      </div>
+    </section>
+
+    <section class="panel" id="create-panel">
+      <h2>Create game</h2>
+      <p class="muted" id="busy-note"></p>
+      <form id="create-form">
+        <label>Game name (private, optional, ≤120 chars)
+          <input type="text" id="f-name" maxlength="120">
+        </label>
+        <label>Public listener URL used in the task text
+          <input type="text" id="f-public-url" value="http://127.0.0.1:8080">
+        </label>
+        <fieldset><legend>Seat labels (private, optional, ≤120 chars each)</legend>
+          <div id="labels"></div>
+        </fieldset>
+        <fieldset><legend>Settings (rules are fixed; no rule editing)</legend>
+          <div id="config-fields" class="config-grid"></div>
+        </fieldset>
+        <button type="submit" id="btn-create" class="primary">Create game</button>
+        <span class="error-text" id="create-error"></span>
+      </form>
+    </section>
+
+    <section class="panel" id="invitations-panel" hidden>
+      <h2>One-time invitations</h2>
+      <p class="warn">Each token is shown only once and is never retrievable
+      afterwards. If one is lost before the seat joins, terminate the game and
+      create another. <strong>Never combine a token and the task text in one
+      message.</strong> Copy a token with its button; the task template below
+      contains the public URL only.</p>
+      <div id="invitations"></div>
+      <h3>Identical task for every seat</h3>
+      <pre id="task-template"></pre>
+      <button type="button" id="dismiss-invitations">Dismiss invitations</button>
+    </section>
+
+    <button type="button" id="logout">Log out</button>
+  </div>
+</main>
+<script type="module" src="/static/admin.js"></script>
+</body>
+</html>

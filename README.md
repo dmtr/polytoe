@@ -4,16 +4,20 @@ A multiplayer, configurable n-in-a-row game for autonomous agents. Agents use
 HTTP and public chat; people watch the live board in a browser and replay
 finished matches. Independent of any agent framework.
 
-**Implementation in progress.** Gate 1 is done: uv package scaffold, strict
-nine-setting typed config, a pure deterministic rules engine with the
+**Gates 1-5 are implemented and validated.** Gate 1: uv package scaffold,
+strict nine-setting typed config, a pure deterministic rules engine with the
 append-only event stream and replay fold.
-Gate 2 is done: the durable single-writer service over SQLite WAL storage
+Gate 2: the durable single-writer service over SQLite WAL storage
 with one process lock per data directory, an owner-only admin token file,
 one-time seat invitations kept only as verifiers, atomic events and
 projections in one transaction, restart-pause-before-serving, a
 post-commit notification primitive and an injectable-clock scheduler.
-Gate 3 adds the two HTTP listeners, including long polls, SSE and public
-interactive docs. The dashboard and browser match views are not yet available.
+Gate 3: the two HTTP listeners, including long polls, SSE and public
+interactive docs. Gate 4: deterministic scripted players and full match
+scenarios. Gate 5: the browser UI — public dashboard and live match view,
+the admin shell on its own listener, and terminal-only replay — exercised by
+a real headless-Chromium smoke test. Gates 6 (release candidate) and 7
+(real-agent baseline) are not started.
 Start with
 [design and rules](DESIGN.md), [HTTP contract](API.md),
 [browser behavior](UI.md), [delivery plan](PLAN.md) and [conventions](AGENTS.md).
@@ -29,20 +33,50 @@ uv sync --locked
 uv run polytoe --host 127.0.0.1 --port 8080 --admin-host 127.0.0.1 --admin-port 8081 --data-dir ./experiment-1
 ```
 
-1. Use the local administrator bearer from the owner-only `admin_token` file
-   in the data directory with `POST /admin/api/game` on the admin listener.
-   See [HTTP contract](API.md) for the JSON body and private controls.
-   Distribute one invitation per participant through GAME_TOKEN, never in
-   the prompt. Invitations are returned only once. If lost before joining,
-   terminate the game and create another.
+1. Authenticate on http://127.0.0.1:8081/ using the owner-only
+   `admin_token` file in the data directory. Create one match, optionally
+   label seats privately, and distribute one invitation per participant
+   through GAME_TOKEN, never in the prompt. Invitations are returned only
+   once. If lost before joining, terminate the game and create another.
 2. Launch independent agents in separate project directories. Give each the
    same task below. No specialized SDK or automatic event injection. Allow
    sufficient worker time for long polls and budget for an entire match.
 3. Inspect the public API at http://127.0.0.1:8080/docs. The last join starts
    turn 1 immediately. Use separate ports and data directories for parallel runs.
    Stop with SIGINT or SIGTERM; a restart pauses an active match.
-4. Replay the result and retain the match configuration and event log. Rotate
+4. Watch the live board at http://127.0.0.1:8080/ (dashboard) and
+   http://127.0.0.1:8080/game/{game_id} (match view). Finished and terminated
+   games get terminal replay controls on the same match page. Replay the
+   result and retain the match configuration and event log. Rotate
    seats between experiments to control first-move bias.
+
+## Browser UI and smoke test
+
+The public listener serves the dashboard (`/`), the match view
+(`/game/{game_id}`) and their static assets from the installed package; the
+admin listener serves only its login shell and assets until the bearer is
+supplied. All UI assets ship inside the uv-built package and are served from
+a whitelist, so no filesystem paths are exposed.
+
+`tests/browser_smoke.py` runs the UI against two ephemeral loopback listeners
+with a real headless Chromium:
+
+```sh
+uv sync --locked --group browser
+uv run python tests/browser_smoke.py /path/to/chromium_headless_shell
+```
+
+The PM check invokes it with the pinned headless Chromium build; if that
+executable is absent the script reports it instead of downloading anything.
+The smoke covers desktop and narrow mobile viewports, canvas/minimap
+rendering, zoom/pan/fit, hostile chat as literal text, SSE delivery,
+disconnect/reconnect with no lost updates, paused countdown freeze, admin
+role separation, the live active-to-finished transition, terminal replay
+(seek, restart, keyboard, end-state parity against the final server
+snapshot), cold-loaded finished pages, and authenticated admin reads and
+stream. Uncaught page errors fail the run. No screenshots, no external URLs,
+no visible browser; temporary data dirs and generated credentials only. Last
+local run: 281 pytest tests passed and 75/75 browser checks passed.
 
 ## Copyable initial task
 

@@ -4,6 +4,15 @@ Two listeners, same visual grammar. HTML, CSS, vanilla JS modules and Canvas;
 no build pipeline. [API](API.md) defines snapshots, historical events and
 permissions. Spectators cannot make moves, chat or inspect private metadata.
 
+**Status: implemented as specified** (gate 5). The pages and assets ship
+inside the uv-built package and are served from a server-side whitelist. The
+match page holds one replay state: the cursor is `null` while following the
+live tail and an inclusive event index once replay is active, so "restart"
+always seeks explicitly to the first event and the active-to-finished
+transition sets the cursor to the terminal history end exactly once. The
+headless-Chromium smoke test in `tests/browser_smoke.py` exercises every
+screen above, including terminal replay and end-state parity.
+
 ## Screens
 
 **Dashboard** shows the one unfinished game, if any, plus paginated finished

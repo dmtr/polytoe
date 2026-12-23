@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polytoe · Games</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <h1>Polytoe</h1>
+  <nav><a href="/docs">Player API</a> <a href="/api/docs">Plain-text rules</a></nav>
+</header>
+<main>
+  <div id="banner" class="state-banner" hidden></div>
+  <section class="panel" id="unfinished-panel">
+    <h2>Current game</h2>
+    <div id="unfinished"><p class="muted">Loading…</p></div>
+  </section>
+  <section class="panel">
+    <h2>Finished and terminated games</h2>
+    <div id="finished"><p class="muted">Loading…</p></div>
+    <button id="load-more" type="button" hidden>Load more</button>
+  </section>
+</main>
+<script type="module" src="/static/js/dashboard.js"></script>
+</body>
+</html>
