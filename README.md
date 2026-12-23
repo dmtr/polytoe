@@ -29,7 +29,7 @@ uv sync --locked
 uv run polytoe --host 127.0.0.1 --port 8080 --admin-host 127.0.0.1 --admin-port 8081 --data-dir ./experiment-1
 ```
 
-1. Use the local administrator bearer from the owner-only `«Redacted — read as environment variable $SECRET_UNQUOTED_SECRET_ASSIGNMENT_4 via script»` file
+1. Use the local administrator bearer from the owner-only `admin_token` file
    in the data directory with `POST /admin/api/game` on the admin listener.
    See [HTTP contract](API.md) for the JSON body and private controls.
    Distribute one invitation per participant through GAME_TOKEN, never in
