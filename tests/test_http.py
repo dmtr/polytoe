@@ -24,16 +24,16 @@ def bearer(value):
 
 @pytest.fixture
 async def pair(tmp_path, clock):
-    async with listeners(tmp_path, clock=clock) as live:
-        async with (
-            httpx.AsyncClient(base_url=live.public_url, trust_env=False) as public,
-            httpx.AsyncClient(
-                base_url=live.admin_url,
-                headers=bearer(live.service.admin_token),
-                trust_env=False,
-            ) as admin,
-        ):
-            yield public, admin, live.service
+    async with (
+        listeners(tmp_path, clock=clock) as live,
+        httpx.AsyncClient(base_url=live.public_url, trust_env=False) as public,
+        httpx.AsyncClient(
+            base_url=live.admin_url,
+            headers=bearer(live.service.admin_token),
+            trust_env=False,
+        ) as admin,
+    ):
+        yield public, admin, live.service
 
 
 async def create(admin, **config):

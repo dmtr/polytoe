@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         asyncio.run(_run(args))
-    except Exception:
+    except Exception:  # noqa: BLE001 - never log raw startup or storage errors
         print(
             "polytoe: server failure; check listener addresses and data directory",
             file=sys.stderr,

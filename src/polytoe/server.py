@@ -90,3 +90,11 @@ async def listeners(
                 feed.drain()
                 for server in servers:
                     server.should_exit = True
+                # Also drain if the caller exits the context with an exception.
+                await asyncio.gather(*tasks)
+                # Uvicorn cancels stalled requests after its grace period; let
+                # those cancellations unwind before ExitStack closes storage.
+                for server in servers:
+                    await asyncio.gather(
+                        *server.server_state.tasks, return_exceptions=True
+                    )

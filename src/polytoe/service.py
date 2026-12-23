@@ -121,7 +121,8 @@ class CommitNotifier:
                 return
             self._async_waiters.add(waiter)
         try:
-            await asyncio.wait_for(waiter, timeout)
+            async with asyncio.timeout(timeout):
+                await waiter
         except TimeoutError:
             pass
         finally:

@@ -7,7 +7,7 @@ assets may be added outside the authenticated router.
 
 import json
 from importlib.resources import files
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -22,6 +22,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from .auth import is_token
 from .config import DEFAULTS
 from .errors import EngineError
+from .service import EVENT_TIMEOUT_MAX
 from .streams import EventFeed
 
 _STATUS = {
@@ -96,7 +97,7 @@ class _Boundary:
             await self.app(scope, receive, respond)
         except ClientDisconnect:
             return
-        except Exception:
+        except Exception:  # noqa: BLE001 - suppress untrusted exception data
             # Once streaming has started only the connection can be closed.
             if not started:
                 await _error("internal_error")(scope, receive, respond)
@@ -112,6 +113,23 @@ def _app(authority: str | None = None) -> FastAPI:
         redoc_url=None,
         openapi_url=None,
         redirect_slashes=False,
+        responses={
+            422: {
+                "description": "Invalid request",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["error", "message"],
+                            "properties": {
+                                "error": {"type": "string"},
+                                "message": {"type": "string"},
+                            },
+                        }
+                    }
+                },
+            }
+        },
     )
     app.add_middleware(_Boundary, authority=authority)
 
@@ -137,9 +155,11 @@ def _invalid() -> EngineError:
     return EngineError("invalid_request", "invalid request")
 
 
-def _bearer(
+async def _bearer(
     request: Request,
-    auth: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
+    auth: Annotated[
+        HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))
+    ],
 ) -> str:
     if (
         len(request.headers.getlist("authorization")) != 1
@@ -253,7 +273,7 @@ def _reads(feed: EventFeed, *, private: bool) -> APIRouter:
     ):
         await _empty(request, "after", "timeout", "limit")
         seconds = _number(timeout)
-        if seconds > 60:
+        if seconds > EVENT_TIMEOUT_MAX:
             raise _invalid()
         return await feed.poll(
             request, game_id, _number(after), _number(limit), seconds
