@@ -95,3 +95,7 @@ credential, private label or strategic advice.
 
 Use trusted local processes initially. Separate ports and API credentials do
 not isolate processes running as the same OS user. No Docker requirement.
+
+## License
+
+Polytoe is available under the [MIT License](LICENSE).
