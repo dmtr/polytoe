@@ -9,3 +9,5 @@ experiment-*/
 *.sqlite*
 *.db*
 admin.token
+
+.review/
