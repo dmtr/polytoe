@@ -389,10 +389,13 @@ class Storage:
         )
 
     def list_rows(self, offset: int, limit: int) -> list[sqlite3.Row]:
-        """Newest game rows first, for the public listing."""
+        """Newest game IDs first; summaries come from verified game state."""
+        # SQLite binds signed 64-bit integers. A larger offset is past any row.
+        if offset >= 1 << 63:
+            return []
         return list(
             self._conn.execute(
-                "SELECT * FROM games ORDER BY created_at DESC, rowid DESC "
+                "SELECT game_id FROM games ORDER BY created_at DESC, rowid DESC "
                 "LIMIT ? OFFSET ?",
                 (limit, offset),
             )

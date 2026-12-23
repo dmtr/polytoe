@@ -144,11 +144,33 @@ class TestReplayParity:
             conn.close()
         reopened = PolytoeService.open(tmp_path / "d", clock=clock)
         try:
-            with pytest.raises(RuntimeError) as info:
+            with pytest.raises(RuntimeError, match="move_count mismatch"):
+                reopened.list_games()
+            with pytest.raises(RuntimeError, match="move_count mismatch"):
                 reopened.get_game(game_id)
-            assert "move_count mismatch" in str(info.value)
         finally:
             reopened.shutdown()
+
+    def test_listing_replays_only_uncached_games_on_the_page(
+        self, service, monkeypatch
+    ):
+        first = service.create_game()["game"]["game_id"]
+        terminated = service.terminate(first)
+        waiting = service.create_game()["game"]
+        service._games.clear()
+        replayed = []
+        payloads = service._storage.event_payloads
+
+        def read_events(game_id):
+            replayed.append(game_id)
+            return payloads(game_id)
+
+        monkeypatch.setattr(service._storage, "event_payloads", read_events)
+        assert service.list_games(limit=1) == {"games": [waiting], "next_offset": 1}
+        assert replayed == [waiting["game_id"]]
+        assert service.list_games()["games"] == [waiting, terminated]
+        assert service.list_games(offset=1)["games"] == [terminated]
+        assert replayed == [waiting["game_id"], first]
 
 
 class TestRollbackSafety:

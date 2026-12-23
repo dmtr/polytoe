@@ -220,6 +220,42 @@ class TestShutdown:
                 poll.result(timeout=5)
             assert error.value.code == "service_closed"
 
+    def test_shutdown_before_listing_acquires_lock(self, service):
+        fresh_waiting(service)
+        reached = threading.Event()
+        service._lock = LockProbe(service._lock, on_contention=reached.set)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with service._lock:
+                listing = pool.submit(service.list_games)
+                assert reached.wait(5)
+                service.shutdown()
+            with pytest.raises(EngineError) as error:
+                listing.result(timeout=5)
+            assert error.value.code == "service_closed"
+
+    def test_shutdown_cannot_split_listing_after_settlement(self, service, monkeypatch):
+        game_id = fresh_waiting(service)
+        settled = threading.Event()
+        closing = threading.Event()
+        settle_due = service.settle_due
+
+        def after_settlement():
+            count = settle_due()
+            settled.set()
+            assert closing.wait(5)
+            return count
+
+        service._lock = LockProbe(service._lock, on_contention=closing.set)
+        monkeypatch.setattr(service, "settle_due", after_settlement)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            listing = pool.submit(service.list_games)
+            assert settled.wait(5)
+            service.shutdown()
+            # Without the outer listing lock, shutdown finishes uncontended
+            # and the subsequent listing query would run on closed storage.
+            closing.set()
+            assert listing.result(timeout=5)["games"][0]["game_id"] == game_id
+
     def test_shutdown_waits_for_in_flight_poll_read(self, service, monkeypatch):
         game_id = fresh_waiting(service)
         service._games.clear()  # force an actual SQLite read

@@ -50,7 +50,6 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
-import json
 import os
 import sqlite3
 import threading
@@ -65,14 +64,13 @@ from . import engine as eng
 from .auth import ensure_admin_token, is_token, new_token, tokens_equal, verifier_for
 from .clock import Clock, FakeClock, SystemClock
 from .config import GameConfig
-from .engine import ACTIVE, FINISHED, PAUSED, TERMINATED, Game, format_ts
+from .engine import ACTIVE, FINISHED, TERMINATED, Game, format_ts
 from .errors import EngineError
 from .storage import Storage, dumps
 
 EVENT_TIMEOUT_MAX = 60
 EVENT_LIMIT_MAX = 500
 LIST_LIMIT_MAX = 500
-LIST_OFFSET_MAX = 1_000_000
 MAX_NAME_LENGTH = 120
 
 
@@ -500,16 +498,23 @@ class PolytoeService:
     # ------------------------------------------------------------------
 
     def list_games(self, *, offset: int = 0, limit: int = 100) -> dict[str, Any]:
-        """GET /api/games: {games: [Summary], next_offset} newest first."""
-        offset = _require_int_in("offset", offset, 0, LIST_OFFSET_MAX)
+        """GET /api/games: {games: [Summary], next_offset} newest first.
+
+        Any nonnegative offset is valid; past the end the page is empty.
+        Settlement and the page share one lock. Like detail reads, summaries
+        use the verified game cache, replaying only on first access.
+        """
+        offset = _require_int_in("offset", offset, 0, None)
         limit = _require_int_in("limit", limit, 1, LIST_LIMIT_MAX)
-        self.settle_due()
         with self._lock:
+            if self._closed:
+                raise EngineError("service_closed", "the service is shutting down")
+            self.settle_due()
             rows = self._storage.list_rows(offset, limit + 1)
-            has_more = len(rows) > limit
-            rows = rows[:limit]
-            games = [self._summary_from_row(row) for row in rows]
-            next_offset = offset + len(games) if has_more else None
+            games = [
+                self._load_locked(row["game_id"]).summary() for row in rows[:limit]
+            ]
+            next_offset = offset + limit if len(rows) > limit else None
             return {"games": games, "next_offset": next_offset}
 
     def get_game(self, game_id: str | uuid.UUID) -> dict[str, Any]:
@@ -841,24 +846,3 @@ class PolytoeService:
         # transaction rechecks the deadline and samples its own decision time.
         if self.clock.now() >= game.turn_deadline:
             self._act_locked(game)
-
-    def _summary_from_row(self, row: Any) -> dict[str, Any]:
-        """Summary view straight from the projection row (no replay)."""
-        config = json.loads(row["config_json"])
-        return {
-            "game_id": row["game_id"],
-            # Reformat the fixed-width storage value to the public view format.
-            "created_at": format_ts(eng.parse_ts(row["created_at"])),
-            "status": row["phase"],
-            "players_joined": row["players_joined"],
-            "max_players": config["max_players"],
-            "move_count": row["move_count"],
-            "max_moves": config["max_moves"],
-            "turn": row["turn"],
-            "current_player": (
-                row["current_player"] if row["phase"] in (ACTIVE, PAUSED) else None
-            ),
-            "turn_started_at": row["turn_started_at"],
-            "turn_deadline": (row["turn_deadline"] if row["phase"] == ACTIVE else None),
-            "last_event_id": row["last_event_id"],
-        }

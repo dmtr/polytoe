@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import threading
-import time
+from functools import partial
+from queue import Queue
 
 import pytest
-from conftest import small_config, started, wait_until
+from conftest import small_config, started
 
 from polytoe.errors import EngineError
 
@@ -19,15 +20,35 @@ def make(service, **overrides):
     )
 
 
+def run_concurrently(*actions):
+    """Start the actions together and propagate worker failures to pytest."""
+    barrier = threading.Barrier(len(actions))
+    failures = []
+
+    def run(action):
+        try:
+            barrier.wait(timeout=5)
+            action()
+        except Exception as error:
+            failures.append(error)
+
+    threads = [threading.Thread(target=run, args=(action,)) for action in actions]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    if failures:
+        raise failures[0]
+
+
 class TestConcurrentActions:
     def test_duplicate_moves_commit_exactly_one_mark(self, service):
         game_id, tokens = started(service)
-        barrier = threading.Barrier(4)
         outcomes: list[str] = []
         lock = threading.Lock()
 
-        def attempt(index):
-            barrier.wait()
+        def attempt():
             try:
                 service.move(game_id, tokens["A"], 1, 0, 0)
                 with lock:
@@ -36,13 +57,7 @@ class TestConcurrentActions:
                 with lock:
                     outcomes.append(error.code)
 
-        threads = [
-            threading.Thread(target=attempt, args=(index,)) for index in range(4)
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        run_concurrently(attempt, attempt, attempt, attempt)
         assert outcomes.count("ok") == 1
         board = service.get_board(game_id)
         assert board["board"][0][0] == "A"
@@ -55,20 +70,7 @@ class TestConcurrentActions:
 
     def test_concurrent_last_join_starts_exactly_once(self, service):
         game_id, tokens = make(service)
-        barrier = threading.Barrier(3)
-
-        def join_all(letter):
-            barrier.wait()
-            service.join(tokens[letter])
-
-        threads = [
-            threading.Thread(target=join_all, args=(letter,))
-            for letter in ("A", "B", "C")
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        run_concurrently(*(partial(service.join, token) for token in tokens.values()))
         summary = service.get_summary(game_id)
         assert summary["status"] == "active"
         assert summary["players_joined"] == 3
@@ -79,12 +81,10 @@ class TestConcurrentActions:
         assert kinds.count("turn_started") == 1
 
     def test_concurrent_create_game_yields_one_unfinished(self, service):
-        barrier = threading.Barrier(2)
         results: list[dict] = []
         lock = threading.Lock()
 
         def create():
-            barrier.wait()
             try:
                 out = service.create_game(config=small_config(max_players=3))
                 with lock:
@@ -93,11 +93,7 @@ class TestConcurrentActions:
                 with lock:
                     results.append(error)  # type: ignore[arg-type]
 
-        threads = [threading.Thread(target=create) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        run_concurrently(create, create)
         summaries = [r for r in results if isinstance(r, dict)]
         errors = [r for r in results if isinstance(r, EngineError)]
         assert len(summaries) == 1
@@ -115,30 +111,20 @@ class TestConcurrentActions:
         service.move(game_id, tokens["A"], 4, 1, 0)
         service.move(game_id, tokens["B"], 5, 1, 1)
         service.move(game_id, tokens["C"], 6, 1, 2)
-        barrier = threading.Barrier(2)
 
         def winning_move():
-            barrier.wait()
             try:
                 service.move(game_id, tokens["A"], 7, 2, 0)
             except EngineError:
                 pass
 
         def chat():
-            barrier.wait()
             try:
                 service.send_chat(game_id, tokens["C"], "good luck")
             except EngineError:
                 pass
 
-        threads = [
-            threading.Thread(target=winning_move),
-            threading.Thread(target=chat),
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        run_concurrently(winning_move, chat)
         # Exactly one finish, one winning mark, no torn projection.
         events = service.events_page(game_id)["events"]
         finished = [e for e in events if e["type"] == "game_finished"]
@@ -152,6 +138,21 @@ class TestConcurrentActions:
         with pytest.raises(EngineError) as info:
             service.move(game_id, tokens["A"], 7, 3, 3)
         assert info.value.code == "game_over"
+
+
+@pytest.fixture
+def scheduler_settlements(service, monkeypatch):
+    """Observe completed scheduler decisions without a settling service read."""
+    settlements = Queue()
+    settle_due = service.settle_due
+
+    def record_settlement():
+        count = settle_due()
+        settlements.put(count)
+        return count
+
+    monkeypatch.setattr(service, "settle_due", record_settlement)
+    return settlements
 
 
 class TestTimerRaces:
@@ -177,42 +178,75 @@ class TestTimerRaces:
         kinds = [e["type"] for e in service.events_page(game_id)["events"]]
         assert "turn_timeout" not in kinds
 
-    def test_scheduler_settles_due_deadline(self, service):
+    def test_scheduler_settles_due_deadline(self, service, scheduler_settlements):
         game_id, tokens = started(service)
         service.start()
         service.clock.advance(120)  # fake time: the scheduler wakes via publish
-        assert wait_until(lambda: service.get_summary(game_id)["turn"] == 2)
+        assert scheduler_settlements.get(timeout=5) == 1
         summary = service.get_summary(game_id)
+        assert summary["turn"] == 2
         assert summary["current_player"] == "B"
         assert service.get_me(game_id, tokens["A"])["consecutive_timeouts"] == 1
         # Fresh deadline: no cascaded misses for scheduler downtime.
         service.clock.advance(121)
-        assert wait_until(lambda: service.get_summary(game_id)["turn"] == 3)
-        assert service.get_summary(game_id)["current_player"] == "C"
+        assert scheduler_settlements.get(timeout=5) == 1
+        summary = service.get_summary(game_id)
+        assert summary["turn"] == 3
+        assert summary["current_player"] == "C"
         me_b = service.get_me(game_id, tokens["B"])
         assert me_b["consecutive_timeouts"] == 1
 
-    def test_scheduler_ignores_stale_wake_after_pause(self, service):
+    @pytest.mark.parametrize("resume_before_wake", [False, True])
+    def test_scheduler_ignores_stale_wake_after_pause(
+        self, service, monkeypatch, scheduler_settlements, resume_before_wake
+    ):
         game_id, tokens = started(service)
+        captured = threading.Event()
+        release = threading.Event()
+        earliest_deadline = service.earliest_deadline
+        old_deadline = earliest_deadline()
+        assert old_deadline is not None
+
+        def hold_first_deadline():
+            deadline = earliest_deadline()
+            if not captured.is_set():
+                assert deadline == old_deadline
+                captured.set()
+                assert release.wait(5)
+            return deadline
+
+        monkeypatch.setattr(service, "earliest_deadline", hold_first_deadline)
         service.start()
-        service.pause(game_id)
-        service.clock.advance(60_000)
-        time.sleep(0.1)  # a scheduler wake fires on the clock publish
+        try:
+            assert captured.wait(5)
+            service.pause(game_id)
+            service.clock.advance(60_000)
+            if resume_before_wake:
+                service.resume(game_id)
+        finally:
+            release.set()
+        assert scheduler_settlements.get(timeout=5) == 0
         summary = service.get_summary(game_id)
-        assert summary["status"] == "paused"
+        assert summary["status"] == ("active" if resume_before_wake else "paused")
         assert service.get_me(game_id, tokens["A"])["consecutive_timeouts"] == 0
         kinds = [e["type"] for e in service.events_page(game_id)["events"]]
         assert "turn_timeout" not in kinds
         # Resume grants a full fresh deadline; the stale wake stays harmless.
-        service.resume(game_id)
+        if not resume_before_wake:
+            service.resume(game_id)
         service.clock.advance(121)
-        assert wait_until(lambda: service.get_summary(game_id)["turn"] == 2)
+        assert scheduler_settlements.get(timeout=5) == 1
+        assert service.get_summary(game_id)["turn"] == 2
         me_a = service.get_me(game_id, tokens["A"])
         assert me_a["consecutive_timeouts"] == 1
 
 
+def unexpected_wait(since, timeout):
+    pytest.fail("an immediate event page must not wait on the notifier")
+
+
 class TestLongPoll:
-    def test_waiter_wakes_on_commit_without_lost_wakeups(self, service):
+    def test_waiter_wakes_on_commit_without_lost_wakeups(self, service, monkeypatch):
         game_id, tokens = started(service)
         head = service.get_summary(game_id)["last_event_id"]
         page_holder: dict = {}
@@ -220,31 +254,39 @@ class TestLongPoll:
         def long_poll():
             page_holder["page"] = service.events_page(game_id, after=head, timeout=60)
 
+        waiting = threading.Event()
+        condition = service.notifier._cond
+        wait = condition.wait
+
+        def signal_wait(timeout):
+            # Still holding the condition: publish cannot pass us until wait
+            # registers this thread and releases the condition atomically.
+            waiting.set()
+            return wait(timeout)
+
+        monkeypatch.setattr(condition, "wait", signal_wait)
         waiter = threading.Thread(target=long_poll)
         waiter.start()
-        time.sleep(0.05)  # the waiter registers and blocks on the notifier
-        began = time.monotonic()
+        assert waiting.wait(5)
         service.send_chat(game_id, tokens["B"], "wake up")  # commits + publish
-        waiter.join(10)
-        elapsed = time.monotonic() - began
+        waiter.join(timeout=5)
+        assert not waiter.is_alive(), "the commit must wake the poll before timeout"
         assert "page" in page_holder
-        assert elapsed < 5, "the waiter must wake on the commit, not the timeout"
         events = page_holder["page"]["events"]
         assert events
         assert events[-1]["type"] == "chat"
         assert events[-1]["message"] == "wake up"
 
-    def test_empty_poll_returns_immediately_when_caught_up(self, service):
+    def test_empty_poll_returns_immediately_when_caught_up(self, service, monkeypatch):
         game_id, _ = started(service)
         head = service.get_summary(game_id)["last_event_id"]
-        began = time.monotonic()
+        monkeypatch.setattr(service.notifier, "wait_for_change", unexpected_wait)
         page = service.events_page(game_id, after=head, timeout=0)
-        assert time.monotonic() - began < 5
         assert page["events"] == []
         assert page["last_event_id"] == head
         assert page["has_more"] is False
 
-    def test_terminal_page_returns_without_waiting(self, service):
+    def test_terminal_page_returns_without_waiting(self, service, monkeypatch):
         game_id, tokens = started(service)
         service.move(game_id, tokens["A"], 1, 0, 0)
         service.move(game_id, tokens["B"], 2, 0, 1)
@@ -254,7 +296,6 @@ class TestLongPoll:
         service.move(game_id, tokens["C"], 6, 1, 2)
         service.move(game_id, tokens["A"], 7, 2, 0)  # finished
         head = service.get_summary(game_id)["last_event_id"]
-        began = time.monotonic()
+        monkeypatch.setattr(service.notifier, "wait_for_change", unexpected_wait)
         page = service.events_page(game_id, after=head, timeout=60)
-        assert time.monotonic() - began < 5
         assert page["events"] == []

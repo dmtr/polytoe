@@ -337,6 +337,29 @@ class TestListing:
         listing = service.list_games()
         assert listing["games"][0] == service.get_summary(game_id)
 
+    def test_next_offset_beyond_a_million_is_usable(self, service, monkeypatch):
+        first = service.create_game()["game"]["game_id"]
+        terminated = service.terminate(first)
+        waiting = service.create_game()["game"]
+        # Model a million newer games without creating a million fixtures.
+        list_rows = service._storage.list_rows
+        monkeypatch.setattr(
+            service._storage,
+            "list_rows",
+            lambda offset, limit: list_rows(offset - 1_000_000, limit),
+        )
+        page = service.list_games(offset=1_000_000, limit=1)
+        assert page == {"games": [waiting], "next_offset": 1_000_001}
+        assert service.list_games(offset=page["next_offset"], limit=1) == {
+            "games": [terminated],
+            "next_offset": None,
+        }
+
+    @pytest.mark.parametrize("offset", [(1 << 63) - 1, 1 << 63, 1 << 100])
+    def test_listing_offset_past_history(self, service, offset):
+        service.create_game()
+        assert service.list_games(offset=offset) == {"games": [], "next_offset": None}
+
     def test_listing_bounds(self, service):
         with pytest.raises(EngineError) as info:
             service.list_games(offset=-1)
