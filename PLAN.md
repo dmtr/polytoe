@@ -1,7 +1,7 @@
 # Polytoe implementation gates
 
-Gates 1-5 are implemented and validated (281 pytest tests, Ruff clean, 82/82
-headless-Chromium smoke checks); gates 6-7 are pending. Keep each milestone
+Gates 1-6 are implemented and validated (281 pytest tests, Ruff clean, 82/82
+headless-Chromium smoke checks); gate 7 is pending. Keep each milestone
 independently testable. Follow [conventions](AGENTS.md). Use deterministic
 clocks, temporary storage and local clients; no paid inference for these gates.
 
@@ -31,10 +31,10 @@ clocks, temporary storage and local clients; no paid inference for these gates.
    real headless Chromium (82/82 checks). Exercise narrow and desktop layouts,
    zoom, pointer mapping, keyboard controls, hostile message text, SSE
    disconnect, clock display, role separation and end-to-end replay parity.
-6. **Release candidate.** Pending. Run offline gates and documented fresh-install
-   workflow. Verify two isolated data dirs and distinct port pairs. Record
-   exact version, effective settings, task template and reproducible bot traces.
-   Review token handling before real agents.
+6. **Release candidate.** Done. Offline gates and the documented fresh-install
+   workflow passed. Two isolated data dirs and distinct port pairs are covered.
+   Exact version, effective settings, task template and reproducible bot traces
+   are in docs/baseline.md. Token handling was reviewed before publication.
 7. **Baseline handoff.** Pending (out of scope for now). With explicit
    authorization, run existing agent
    frameworks as independent processes before changing their memory designs.

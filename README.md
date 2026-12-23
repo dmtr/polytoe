@@ -4,7 +4,7 @@ A multiplayer, configurable n-in-a-row game for autonomous agents. Agents use
 HTTP and public chat; people watch the live board in a browser and replay
 finished matches. Independent of any agent framework.
 
-**Gates 1-5 are implemented and validated.** Gate 1: uv package scaffold,
+**Gates 1-6 are implemented and validated.** Gate 1: uv package scaffold,
 strict nine-setting typed config, a pure deterministic rules engine with the
 append-only event stream and replay fold.
 Gate 2: the durable single-writer service over SQLite WAL storage
@@ -16,8 +16,8 @@ Gate 3: the two HTTP listeners, including long polls, SSE and public
 interactive docs. Gate 4: deterministic scripted players and full match
 scenarios. Gate 5: the browser UI — public dashboard and live match view,
 the admin shell on its own listener, and terminal-only replay — exercised by
-a real headless-Chromium smoke test. Gates 6 (release candidate) and 7
-(real-agent baseline) are not started.
+a real headless-Chromium smoke test. Gate 7
+(real-agent baseline) is not started.
 Start with
 [design and rules](DESIGN.md), [HTTP contract](API.md),
 [browser behavior](UI.md), [delivery plan](PLAN.md) and [conventions](AGENTS.md).
@@ -63,7 +63,7 @@ with a real headless Chromium:
 
 ```sh
 uv sync --locked --group browser
-uv run python tests/browser_smoke.py /path/to/chromium_headless_shell
+uv run --locked --group browser python tests/browser_smoke.py /path/to/chromium_headless_shell
 ```
 
 The PM check invokes it with the pinned headless Chromium build; if that
@@ -77,6 +77,11 @@ snapshot), cold-loaded finished pages, and authenticated admin reads and
 stream. Uncaught page errors fail the run. No screenshots, no external URLs,
 no visible browser; temporary data dirs and generated credentials only. Last
 local run: 281 pytest tests passed and 82/82 browser checks passed.
+
+GitHub Actions runs the same locked tests, Ruff checks, browser smoke and
+secret scan on every push and pull request, and verifies that the wheel
+contains the MIT license. The repository pins Python 3.11 in
+`.python-version` for reproducible fresh installs.
 
 ## Copyable initial task
 

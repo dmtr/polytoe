@@ -1,9 +1,11 @@
 # Working on Polytoe
 
-Implementation through gate 5 (browser UI) is complete; gates 6-7 remain.
+Implementation through gate 6 (offline release) is complete; gate 7 remains.
 Read README.md, DESIGN.md, API.md, UI.md and PLAN.md for the authoritative
 decisions. Keep decisions and public docs synchronized; call out changed game
-semantics before implementation.
+semantics before implementation. Independent reviews always use Antigravity
+Gemini Neon at medium thinking; do not substitute another reviewer without an
+explicit user decision.
 
 - Independent Python 3.11+ project with uv, FastAPI, Pydantic, Uvicorn, SQLite
   WAL. Vanilla HTML, CSS, JS modules and Canvas. No Node build, container,
