@@ -186,9 +186,9 @@ class Scheduler:
     def _run(self) -> None:
         try:
             self._run_loop()
-        except Exception:
-            # This also covers failures outside a locked database operation,
-            # such as sampling the clock or waiting for the next wakeup.
+        except Exception:  # noqa: BLE001 - any scheduler exit must fail closed
+            # Report a safe service error, not a thread traceback containing
+            # storage or clock exception details.
             self._service._mark_scheduler_failed()
 
     def _run_loop(self) -> None:
