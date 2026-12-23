@@ -1,6 +1,6 @@
 # Polytoe implementation gates
 
-Gates 1-5 are implemented and validated (281 pytest tests, Ruff clean, 75/75
+Gates 1-5 are implemented and validated (281 pytest tests, Ruff clean, 82/82
 headless-Chromium smoke checks); gates 6-7 are pending. Keep each milestone
 independently testable. Follow [conventions](AGENTS.md). Use deterministic
 clocks, temporary storage and local clients; no paid inference for these gates.
@@ -28,7 +28,7 @@ clocks, temporary storage and local clients; no paid inference for these gates.
    test clients, never strategic server endpoints.
 5. **[Browser](UI.md).** Done: dashboard, live canvas, minimap, chat, roster,
    admin controls and terminal replay are implemented and smoke-tested in a
-   real headless Chromium (75/75 checks). Exercise narrow and desktop layouts,
+   real headless Chromium (82/82 checks). Exercise narrow and desktop layouts,
    zoom, pointer mapping, keyboard controls, hostile message text, SSE
    disconnect, clock display, role separation and end-to-end replay parity.
 6. **Release candidate.** Pending. Run offline gates and documented fresh-install

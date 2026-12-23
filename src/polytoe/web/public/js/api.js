@@ -137,12 +137,10 @@ export class GameStream {
       }
     };
     source.onerror = () => {
-      // Dropped connection: backfill the gap through REST, then follow again.
-      // Guard the close: a stale source can error after this.source was nulled.
-      if (this.source === source) {
-        this.source = null;
-        source.close();
-      }
+      // A stale source must not close or reschedule the replacement stream.
+      if (this.source !== source) return;
+      this.source = null;
+      source.close();
       if (this.stopped || this.terminal) return;
       this.onStatus("reconnecting");
       this._scheduleRecover(250);

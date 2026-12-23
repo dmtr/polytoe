@@ -241,6 +241,20 @@ def run_browser(executable):
                     z4 = float(page.locator("#board-wrap").get_attribute("data-zoom"))
                     check("wheel zoom around pointer works", z4 > z2)
 
+                    # --- chat scroll is preserved and jump-to-newest is meaningful ---
+                    page.evaluate(
+                        """() => {
+                          const c = document.getElementById('chat-log');
+                          c.style.maxHeight = '72px';
+                          c.scrollTop = 0;
+                          c.dispatchEvent(new Event('scroll'));
+                        }"""
+                    )
+                    check(
+                        "scrolling up offers jump to newest",
+                        page.locator("#jump-newest").is_visible(),
+                    )
+
                     # --- SSE: new event appears without reload ---
                     server.move("A", 1, 0, 0)
                     wait_for(
@@ -248,6 +262,19 @@ def run_browser(executable):
                         "() => document.querySelector('#board-wrap').dataset.marks === '1'",
                     )
                     check("SSE delivers new move", True)
+                    check(
+                        "chat update preserves an older scroll position",
+                        page.locator("#chat-log").evaluate("(c) => c.scrollTop") == 0
+                        and page.locator("#jump-newest").is_visible(),
+                    )
+                    page.click("#jump-newest")
+                    check(
+                        "jump to newest scrolls down and hides itself",
+                        page.locator("#jump-newest").is_hidden()
+                        and page.locator("#chat-log").evaluate(
+                            "(c) => c.scrollTop + c.clientHeight >= c.scrollHeight - 24"
+                        ),
+                    )
 
                     # --- disconnect / reconnect with no lost updates ---
                     page.evaluate("() => window.__polytoe.closeStream()")
@@ -366,6 +393,17 @@ def run_browser(executable):
                     )
                     check("admin live view follows the active game", True)
                     check(
+                        "admin live board initially fits its viewport",
+                        apage.evaluate("() => window.__polytoeAdmin.liveScale") > 1,
+                    )
+                    check(
+                        "admin explains automatic start after the last join",
+                        "turn 1 starts automatically"
+                        in apage.locator("#auto-start-note").inner_text()
+                        and "no manual start"
+                        in apage.locator("#auto-start-note").inner_text(),
+                    )
+                    check(
                         "admin roster shows joined seats with private labels",
                         apage.locator("#live-roster table tr").count() == 4
                         and "alpha" in apage.locator("#live-roster").inner_text()
@@ -447,6 +485,42 @@ def run_browser(executable):
                         "admin resume unfreezes countdown",
                         page.locator("#st-countdown").get_attribute("data-frozen")
                         == "false",
+                    )
+
+                    # --- failed initial history fetch stops safely; active-game
+                    # logout/re-login resets and restarts the same live view ---
+                    errors_before = len(page_errors)
+                    apage.route(
+                        "**/admin/api/game/*/events?**",
+                        lambda route: route.abort(),
+                    )
+                    apage.click("#logout")
+                    apage.fill("#token", server.admin_token)
+                    apage.click("#login")
+                    wait_for(
+                        apage,
+                        "() => document.querySelector('#live-conn').dataset.status === 'error'",
+                    )
+                    check(
+                        "admin initial history failure stops safely",
+                        apage.locator("#live-panel").is_hidden()
+                        and len(page_errors) == errors_before,
+                    )
+                    apage.unroute("**/admin/api/game/*/events?**")
+                    apage.click("#logout")
+                    apage.fill("#token", server.admin_token)
+                    apage.click("#login")
+                    wait_for(
+                        apage,
+                        "() => !document.querySelector('#live-panel').hidden && document.querySelector('#live-status').dataset.phase === 'active'",
+                        timeout=15000,
+                    )
+                    check(
+                        "active-game logout and re-login restarts the live view",
+                        apage.evaluate("() => window.__polytoeAdmin.liveGameId")
+                        == server.game_id
+                        and apage.evaluate("() => window.__polytoeAdmin.refreshLoops")
+                        == 1,
                     )
 
                     # --- narrow mobile viewport ---

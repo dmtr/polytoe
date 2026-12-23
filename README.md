@@ -76,7 +76,7 @@ role separation, the live active-to-finished transition, terminal replay
 snapshot), cold-loaded finished pages, and authenticated admin reads and
 stream. Uncaught page errors fail the run. No screenshots, no external URLs,
 no visible browser; temporary data dirs and generated credentials only. Last
-local run: 281 pytest tests passed and 75/75 browser checks passed.
+local run: 281 pytest tests passed and 82/82 browser checks passed.
 
 ## Copyable initial task
 

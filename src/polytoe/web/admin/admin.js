@@ -112,6 +112,7 @@ async function refreshCurrent() {
     banner(error.message, true);
     return;
   }
+  banner("", false);
   const live = games.find((g) => !["finished", "terminated"].includes(g.status));
   $("busy-note").textContent = live
     ? "An unfinished game exists; creation is disabled until it ends."
@@ -128,7 +129,13 @@ async function refreshCurrent() {
     delete $("current").dataset.gameId;
     return;
   }
-  const game = await authed(`/admin/api/game/${live.game_id}`);
+  let game;
+  try {
+    game = await authed(`/admin/api/game/${live.game_id}`);
+  } catch (error) {
+    banner(error.message, true);
+    return;
+  }
   const players = game.players
     .map((p) => `${p.letter}${p.joined ? " joined" : " not joined"}${p.eliminated ? " (eliminated)" : ""}${game.name || game.labels[p.letter] ? ` — ${game.labels[p.letter] || ""}` : ""}`)
     .join("; ");
@@ -331,4 +338,6 @@ $("btn-terminate").addEventListener("click", () => control("terminate"));
 window.__polytoeAdmin = {
   get refreshLoops() { return refreshTimer ? 1 : 0; },
   get signedIn() { return Boolean(token); },
+  get liveGameId() { return liveView ? liveView.gameId : null; },
+  get liveScale() { return liveView ? liveView.scale : 0; },
 };

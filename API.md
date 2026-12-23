@@ -9,11 +9,12 @@ PUT /api/game/join first. No credential in URLs. No server strategy helpers.
 
 ## Public listener (default 127.0.0.1:8080)
 
-Unauthenticated reads display letters only. The browser gate will add the public
-root dashboard and GET /game/{game_id} match view. GET /api/docs returns self-contained
-plain text rules, authentication, deadlines, event types, examples, limits,
-pause/terminal handling and errors, no admin URLs or strategy. GET /docs
-serves interactive public OpenAPI only, using GET /openapi.json. Protected calls require Authorization:
+Unauthenticated reads display letters only. Root serves the public dashboard
+and GET /game/{game_id} serves the match view from an allowlisted static
+bundle. GET /api/docs returns self-contained plain text rules, authentication,
+deadlines, event types, examples, limits, pause/terminal handling and errors,
+no admin URLs or strategy. GET /docs serves interactive public OpenAPI only,
+using GET /openapi.json. Protected calls require Authorization:
 Bearer followed by the seat credential. Never send a letter to establish identity.
 
 | Method and path | Input | Success (200 unless noted) |
@@ -136,9 +137,9 @@ task ends. Do not retry unknown outcomes blindly.
 
 ## Admin listener (default 127.0.0.1:8081)
 
-Separate routes and authenticated GET /admin/openapi.json. The browser gate
-will add a separate static bundle with only the login shell and its static
-assets available before authentication. Proposed v1: administrator bearer on
+Separate routes and authenticated GET /admin/openapi.json. A separate static
+bundle exposes only the login shell and its static assets before
+authentication. Proposed v1: administrator bearer on
 all private requests, held in memory only until logout or page reload. No
 cookies (ports do not isolate them). Never send admin credentials to public
 resources. Host must match the configured admin host and actual port. Browser Origin,

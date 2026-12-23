@@ -172,7 +172,8 @@ const SYSTEM_TEXT = {
 };
 
 function renderChat(s) {
-  const atBottom = els.chat.scrollTop + els.chat.clientHeight >= els.chat.scrollHeight - 24;
+  const previousScrollTop = els.chat.scrollTop;
+  const atBottom = previousScrollTop + els.chat.clientHeight >= els.chat.scrollHeight - 24;
   els.chat.replaceChildren();
   for (const event of s.events) {
     const div = document.createElement("div");
@@ -209,8 +210,12 @@ function renderChat(s) {
     div.addEventListener("click", () => seekTo(event.id - 1));
     els.events.append(div);
   }
-  if (atBottom || replay.cursor !== null) els.chat.scrollTop = els.chat.scrollHeight;
-  els.jump.hidden = true;
+  if (atBottom || replay.cursor !== null) {
+    els.chat.scrollTop = els.chat.scrollHeight;
+  } else {
+    els.chat.scrollTop = Math.min(previousScrollTop, els.chat.scrollHeight);
+  }
+  els.jump.hidden = atBottom || replay.cursor !== null;
 }
 
 function render(pulse = false) {
@@ -405,7 +410,8 @@ followBtn.addEventListener("click", () => {
   followBtn.setAttribute("aria-pressed", String(board.follow));
 });
 els.chat.addEventListener("scroll", () => {
-  els.jump.hidden = els.chat.scrollTop + els.chat.clientHeight < els.chat.scrollHeight - 24;
+  const atBottom = els.chat.scrollTop + els.chat.clientHeight >= els.chat.scrollHeight - 24;
+  els.jump.hidden = atBottom || replay.cursor !== null;
 });
 els.jump.addEventListener("click", () => { els.chat.scrollTop = els.chat.scrollHeight; els.jump.hidden = true; });
 

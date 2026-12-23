@@ -41,12 +41,13 @@ export function createLiveView(els, fetchAuthed) {
     render(hadMove);
   }
 
-  async function backfill() {
+  async function backfill(myRun) {
     // Ordered gap backfill through REST; has_more is never ignored.
     for (;;) {
       const page = await authedJSON(
         `/admin/api/game/${gameId}/events?after=${cursor}&timeout=0&limit=500`,
       );
+      if (stopped || myRun !== runId) return;
       if (page.events.length) {
         cursor = page.events[page.events.length - 1].id;
         apply(page.events);
@@ -59,14 +60,19 @@ export function createLiveView(els, fetchAuthed) {
 
   async function readStream(myRun) {
     const response = await fetchAuthed(`/admin/api/game/${gameId}/stream?after=${cursor}`);
+    if (myRun !== runId || stopped) {
+      if (response.body) await response.body.cancel().catch(() => {});
+      return;
+    }
     if (response.status === 401) throw new Error("invalid credential");
     if (!response.ok) throw new Error(`stream failed (${response.status})`);
-    reader = response.body.getReader();
+    const myReader = response.body.getReader();
+    reader = myReader;
     const decoder = new TextDecoder();
     let buffer = "";
     try {
       for (;;) {
-        const { done, value } = await reader.read();
+        const { done, value } = await myReader.read();
         if (myRun !== runId || stopped) return;
         if (done) return; // server closed; the loop reconnects by cursor
         buffer += decoder.decode(value, { stream: true });
@@ -92,14 +98,14 @@ export function createLiveView(els, fetchAuthed) {
         }
       }
     } finally {
-      reader = null;
+      if (reader === myReader) reader = null;
     }
   }
 
   async function run(myRun) {
     while (!stopped && myRun === runId) {
       try {
-        await backfill();
+        await backfill(myRun);
         if (stopped || myRun !== runId) return;
         if (isTerminal(state)) {
           setConn("done");
@@ -107,6 +113,11 @@ export function createLiveView(els, fetchAuthed) {
         }
         setConn("live");
         await readStream(myRun);
+        if (stopped || myRun !== runId) return;
+        if (isTerminal(state)) {
+          setConn("done");
+          return;
+        }
       } catch (error) {
         if (stopped || myRun !== runId) return;
         setConn(error.message === "invalid credential" ? "unauthorized" : "reconnecting");
@@ -232,16 +243,18 @@ export function createLiveView(els, fetchAuthed) {
     async start(nextGameId) {
       this.stop();
       gameId = nextGameId;
-      runId += 1;
+      const myRun = ++runId;
       stopped = false;
       try {
         detail = await authedJSON(`/admin/api/game/${gameId}`);
+        if (stopped || myRun !== runId) return;
         const events = [];
         let after = 0;
         for (;;) {
           const page = await authedJSON(
             `/admin/api/game/${gameId}/events?after=${after}&timeout=0&limit=500`,
           );
+          if (stopped || myRun !== runId) return;
           events.push(...page.events);
           after = page.last_event_id;
           if (!page.has_more) break;
@@ -249,17 +262,25 @@ export function createLiveView(els, fetchAuthed) {
         state = fold(events);
         cursor = state.lastEventId;
       } catch (error) {
+        if (stopped || myRun !== runId) return;
         setConn(error.message === "invalid credential" ? "unauthorized" : "error");
         state = null;
+        cursor = 0;
+        return;
       }
+      if (stopped || myRun !== runId) return;
+      // The board must be visible before measuring and fitting its viewport.
+      els.panel.hidden = false;
       if (!board) {
         board = new BoardView(els.board, els.minimap, {
           onInspect(x, y) { inspect(x, y); },
         });
       }
+      board.resize();
+      board.setState(state);
+      board.fitBoard();
       render();
-      els.panel.hidden = false;
-      run(runId);
+      run(myRun);
     },
     stop() {
       stopped = true;
@@ -268,8 +289,14 @@ export function createLiveView(els, fetchAuthed) {
         reader.cancel().catch(() => {});
         reader = null;
       }
+      els.panel.hidden = true;
+      gameId = null;
+      detail = null;
+      state = null;
+      cursor = 0;
     },
     get gameId() { return gameId; },
     get cursor() { return cursor; },
+    get scale() { return board ? board.view.scale : 0; },
   };
 }
