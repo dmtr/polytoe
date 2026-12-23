@@ -69,7 +69,7 @@ from .clock import Clock, FakeClock, SystemClock
 from .config import GameConfig
 from .engine import ACTIVE, FINISHED, TERMINATED, Game, format_ts
 from .errors import EngineError
-from .storage import Storage, dumps
+from .storage import Storage, dumps, loads
 
 EVENT_TIMEOUT_MAX = 60
 EVENT_LIMIT_MAX = 500
@@ -225,6 +225,33 @@ def _require_int_in(name: str, value: Any, low: int, high: int | None) -> int:
         bound = f"at most {high}" if high is not None else f"at least {low}"
         raise EngineError("invalid_request", f"{name} must be {bound}")
     return value
+
+
+def _historical_summary(row: sqlite3.Row) -> dict[str, Any]:
+    """API Summary allowlist for a finished or terminated projection."""
+    config = loads(row["config_json"])
+    started = row["turn_started_at"]
+    return {
+        "game_id": row["game_id"],
+        "created_at": format_ts(eng.parse_ts(row["created_at"])),
+        "status": row["phase"],
+        "players_joined": row["players_joined"],
+        "max_players": config["max_players"],
+        "move_count": row["move_count"],
+        "max_moves": config["max_moves"],
+        "turn": row["turn"],
+        "current_player": None,
+        "turn_started_at": format_ts(eng.parse_ts(started)) if started else None,
+        "turn_deadline": None,
+        "last_event_id": row["last_event_id"],
+    }
+
+
+def _check_cursor(after: int, head: int) -> None:
+    if after > head:
+        raise EngineError(
+            "invalid_cursor", "cursor is beyond the event stream head", head=head
+        )
 
 
 def _validate_name(name: Any) -> str:
@@ -541,8 +568,8 @@ class PolytoeService:
         """GET /api/games: {games: [Summary], next_offset} newest first.
 
         Any nonnegative offset is valid; past the end the page is empty.
-        Settlement and the page share one lock. Like detail reads, summaries
-        use the verified game cache, replaying only on first access.
+        Settlement and the page share one lock. Only the unfinished game
+        needs a verified fold; immutable summaries use committed projections.
         """
         offset = _require_int_in("offset", offset, 0, None)
         limit = _require_int_in("limit", limit, 1, LIST_LIMIT_MAX)
@@ -550,7 +577,10 @@ class PolytoeService:
             self.settle_due()
             rows = self._storage.list_rows(offset, limit + 1)
             games = [
-                self._load_locked(row["game_id"]).summary() for row in rows[:limit]
+                _historical_summary(row)
+                if row["phase"] in (FINISHED, TERMINATED)
+                else self._load_locked(row["game_id"]).summary()
+                for row in rows[:limit]
             ]
             next_offset = offset + limit if len(rows) > limit else None
             return {"games": games, "next_offset": next_offset}
@@ -563,7 +593,7 @@ class PolytoeService:
             return game.detail()
 
     def get_summary(self, game_id: str | uuid.UUID) -> dict[str, Any]:
-        """Base Summary view (used by listings and by admin mutations)."""
+        """Base Summary view from the verified game state."""
         with self._operation():
             game = self._load_locked(self._normalize_game_id(game_id))
             self._settle_if_due_locked(game)
@@ -614,22 +644,26 @@ class PolytoeService:
             # version before the poll can sleep.
             version = self._notifier.version()
             with self._operation():
-                game = self._load_locked(game_id)
-                if after > game.last_event_id:
-                    raise EngineError(
-                        "invalid_cursor",
-                        "cursor is beyond the event stream head",
-                        head=game.last_event_id,
-                    )
-                self._settle_if_due_locked(game)
-                events = game.events_after(after, limit=limit)
-                remaining = game.last_event_id - after
+                historical = self._storage.historical_events_after(
+                    game_id, after, limit
+                )
+                if historical is not None:
+                    head, events = historical
+                    _check_cursor(after, head)
+                    terminal = True
+                else:
+                    game = self._load_locked(game_id)
+                    _check_cursor(after, game.last_event_id)
+                    self._settle_if_due_locked(game)
+                    events = game.events_after(after, limit=limit)
+                    head = game.last_event_id
+                    terminal = game.phase in (FINISHED, TERMINATED)
+                cursor = events[-1]["id"] if events else after
                 page = {
                     "events": events,
-                    "last_event_id": events[-1]["id"] if events else after,
-                    "has_more": remaining > limit,
+                    "last_event_id": cursor,
+                    "has_more": cursor < head,
                 }
-                terminal = game.phase in (FINISHED, TERMINATED)
             if events or terminal or timeout == 0:
                 return page
             remaining_seconds = end_mono - self._monotonic()
@@ -722,9 +756,8 @@ class PolytoeService:
     def _load_locked(self, game_id: str) -> Game:
         """Cached game, or a fresh replay of the committed stream.
 
-        The replay is the authority: folding the persisted events must
-        reproduce the stored projection (``_verify_projection``) or nothing
-        is served.
+        When recovering state or loading detail, folding the persisted events
+        must reproduce the stored projection (``_verify_projection``).
         """
         cached = self._games.get(game_id)
         if cached is not None:

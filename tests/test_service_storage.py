@@ -147,11 +147,13 @@ class TestReplayParity:
             with pytest.raises(RuntimeError, match="move_count mismatch"):
                 reopened.list_games()
             with pytest.raises(RuntimeError, match="move_count mismatch"):
+                reopened.events_page(game_id, limit=1)
+            with pytest.raises(RuntimeError, match="move_count mismatch"):
                 reopened.get_game(game_id)
         finally:
             reopened.shutdown()
 
-    def test_listing_replays_only_uncached_games_on_the_page(
+    def test_listing_replays_only_the_uncached_unfinished_game(
         self, service, monkeypatch
     ):
         first = service.create_game()["game"]["game_id"]
@@ -170,7 +172,108 @@ class TestReplayParity:
         assert replayed == [waiting["game_id"]]
         assert service.list_games()["games"] == [waiting, terminated]
         assert service.list_games(offset=1)["games"] == [terminated]
+        assert replayed == [waiting["game_id"]]
+        assert set(service._games) == {waiting["game_id"]}
+        # An explicit cold detail load still replays and verifies the archive.
+        detail = service.get_game(first)
+        assert {key: detail[key] for key in terminated} == terminated
         assert replayed == [waiting["game_id"], first]
+
+
+class TestHistoricalReads:
+    def test_cold_summaries_and_pages_match_public_history(
+        self, service, clock, monkeypatch
+    ):
+        created = service.create_game(
+            config=small_config(max_moves=1), name="private", labels={"A": "private A"}
+        )
+        finished = created["game"]["game_id"]
+        for invitation in created["invitations"]:
+            service.join(invitation["token"])
+        mover = created["invitations"][0]["token"]
+        service.send_chat(finished, mover, "<literal>")
+        service.move(finished, mover, 1, 0, 0)
+        clock.advance(0.000001)
+        terminated, seats = make(service)
+        service.join(seats["B"])
+        service.terminate(terminated)
+        ids = [terminated, finished]
+        summaries = [service.get_summary(game_id) for game_id in ids]
+        assert [row["status"] for row in summaries] == ["terminated", "finished"]
+        histories = {game_id: service._games[game_id].events for game_id in ids}
+        service.shutdown()
+
+        def unexpected(*args, **kwargs):
+            pytest.fail("historical reads must not recover a game or wait")
+
+        monkeypatch.setattr(PolytoeService, "_load_locked", unexpected)
+        monkeypatch.setattr(Storage, "event_payloads", unexpected)
+        monkeypatch.setattr(Storage, "mark_rows", unexpected)
+        monkeypatch.setattr(Storage, "seat_rows", unexpected)
+        reopened = PolytoeService.open(service.data_dir, clock=clock)
+        try:
+            monkeypatch.setattr(reopened.notifier, "wait_for_change", unexpected)
+            assert reopened.list_games() == {"games": summaries, "next_offset": None}
+            assert reopened.list_games(limit=1) == {
+                "games": summaries[:1],
+                "next_offset": 1,
+            }
+            assert reopened.list_games(offset=1) == {
+                "games": summaries[1:],
+                "next_offset": None,
+            }
+            for game_id, events in histories.items():
+                head = len(events)
+                first = reopened.events_page(game_id, limit=1)
+                assert first == {
+                    "events": events[:1],
+                    "last_event_id": 1,
+                    "has_more": True,
+                }
+                first["events"][0]["config"].clear()
+                for after in range(0, head, 2):
+                    page = reopened.events_page(game_id, after=after, limit=2)
+                    assert page == {
+                        "events": events[after : after + 2],
+                        "last_event_id": min(after + 2, head),
+                        "has_more": after + 2 < head,
+                    }
+                assert reopened.events_page(game_id, after=head, timeout=60) == {
+                    "events": [],
+                    "last_event_id": head,
+                    "has_more": False,
+                }
+                for beyond in (head + 1, 1 << 100):
+                    with pytest.raises(EngineError) as error:
+                        reopened.events_page(game_id, after=beyond)
+                    assert error.value.code == "invalid_cursor"
+                    assert error.value.details == {"head": head}
+            assert not reopened._games
+        finally:
+            reopened.shutdown()
+
+    def test_page_uses_bounded_index_range_in_head_snapshot(self, service):
+        game_id, _ = started(service, max_moves=3)
+        service.terminate(game_id)
+        service._games.clear()
+        conn = service._storage._conn
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            page = service.events_page(game_id, after=2, limit=1)
+        finally:
+            conn.set_trace_callback(None)
+        assert page["last_event_id"] == 3
+        begin, head, page_sql, commit = statements
+        assert begin == "BEGIN" and commit == "COMMIT"
+        assert "last_event_id" in head
+        assert page_sql.endswith("LIMIT 1")
+        plan = conn.execute("EXPLAIN QUERY PLAN " + page_sql)
+        details = [row["detail"] for row in plan]
+        assert any(
+            "SEARCH events" in step and "game_id=? AND id>?" in step for step in details
+        )
+        assert not any("TEMP B-TREE" in step for step in details)
 
 
 class TestRollbackSafety:

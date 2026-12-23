@@ -868,12 +868,25 @@ class TestSchedulerCommits:
             done.set()
             return count
 
+        move_thread = threading.current_thread()
+
+        def on_contention():
+            # The scheduler can also contend with start() on its initial read.
+            if not staged.is_set():
+                return
+            competitor = move_thread if scheduler_first else service._scheduler._thread
+            if threading.current_thread() is competitor:
+                contended.set()
+
         def before_commit():
-            # Hold the first writer until the other attempts the service lock.
+            if staged.is_set():
+                return
+            writer = service._scheduler._thread if scheduler_first else move_thread
+            assert threading.current_thread() is writer
             staged.set()
             assert contended.wait(5)
 
-        service._lock = LockProbe(service._lock, on_contention=contended.set)
+        service._lock = LockProbe(service._lock, on_contention=on_contention)
         service._storage._before_commit = before_commit
         service.settle_due = scheduler_settle
         service.start()

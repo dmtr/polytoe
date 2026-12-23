@@ -95,7 +95,11 @@ last ID and terminal result together. Notify waiters only after commit. Never
 hold a write transaction during network I/O or long polling. Each read snapshot
 and cursor share a transaction. Readers catch up by sequence, not timestamps.
 Recheck after registering waits to avoid lost notifications. Persisted events
-are the authority for replay; verify folding reproduces the public projection.
+are the authority for replay; verify folding reproduces the public projection
+on recovery and cold detail loads. Reuse verified state for the unfinished
+match. For finished and terminated games, list public summaries from committed
+projections and read bounded event ranges with their head in one SQLite
+snapshot, without loading or caching full histories for either read.
 
 ## Trust boundary
 

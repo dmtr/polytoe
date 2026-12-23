@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from .engine import ACTIVE, Game, format_ts
+from .engine import ACTIVE, FINISHED, TERMINATED, Game, format_ts
 
 # SQLite can use the partial index when the lookup matches its predicate.
 UNFINISHED_PREDICATE = "phase IN ('waiting', 'active', 'paused')"
@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS marks (
   move_number INTEGER NOT NULL,
   PRIMARY KEY (game_id, x, y)
 );
+CREATE INDEX IF NOT EXISTS games_by_creation ON games (created_at);
 DROP INDEX IF EXISTS games_one_unfinished;
 CREATE UNIQUE INDEX IF NOT EXISTS games_one_unfinished
   ON games ((+ 'unfinished')) WHERE {UNFINISHED_PREDICATE};
@@ -349,6 +350,32 @@ class Storage:
             )
         ]
 
+    def historical_events_after(
+        self, game_id: str, after: int, limit: int
+    ) -> tuple[int, list[dict[str, Any]]] | None:
+        """Immutable game head and page in one read snapshot, else use live state."""
+        # Explicit deferred BEGIN: the connection context ends the snapshot
+        # before any live settlement or wait, without invoking the write hook.
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN")
+            row = self._conn.execute(
+                "SELECT last_event_id FROM games WHERE game_id = ? AND phase IN (?, ?)",
+                (game_id, FINISHED, TERMINATED),
+            ).fetchone()
+            if row is None:
+                return None
+            head = row["last_event_id"]
+            # The service rejects cursors beyond the head, including values
+            # too large to bind as SQLite integers.
+            if after >= head:
+                return head, []
+            events = self._conn.execute(
+                "SELECT payload_json FROM events WHERE game_id = ? AND id > ? "
+                "ORDER BY id LIMIT ?",
+                (game_id, after, limit),
+            )
+            return head, [loads(event[0]) for event in events]
+
     def count_marks(self, game_id: str) -> int:
         return int(
             self._conn.execute(
@@ -389,13 +416,15 @@ class Storage:
         )
 
     def list_rows(self, offset: int, limit: int) -> list[sqlite3.Row]:
-        """Newest game IDs first; summaries come from verified game state."""
+        """Newest projections first, excluding private names and results."""
         # SQLite binds signed 64-bit integers. A larger offset is past any row.
         if offset >= 1 << 63:
             return []
         return list(
             self._conn.execute(
-                "SELECT game_id FROM games ORDER BY created_at DESC, rowid DESC "
+                "SELECT game_id, created_at, phase, players_joined, config_json, "
+                "move_count, turn, turn_started_at, last_event_id FROM games "
+                "ORDER BY created_at DESC, rowid DESC "
                 "LIMIT ? OFFSET ?",
                 (limit, offset),
             )
