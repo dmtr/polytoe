@@ -42,6 +42,8 @@ Durability contracts implemented here:
 - ``Scheduler`` settles due deadlines on the injected clock; every settle
   re-reads fresh committed state inside the write path, so stale timer
   wakes (already paused, resumed, settled or finished) are harmless.
+  A scheduler failure wakes polls and rejects further requests and starts
+  with ``scheduler_failed`` until shutdown and reopen; never retry the write.
 - One unfinished game at most (pre-checked and backed by a partial unique
   index); ``create_game`` returns one-time invitations with verifiers.
 """
@@ -55,7 +57,8 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any, Self
@@ -177,7 +180,18 @@ class Scheduler:
             thread.join()
             self._thread = None
 
+    def is_current(self) -> bool:
+        return threading.current_thread() is self._thread
+
     def _run(self) -> None:
+        try:
+            self._run_loop()
+        except Exception:
+            # This also covers failures outside a locked database operation,
+            # such as sampling the clock or waiting for the next wakeup.
+            self._service._mark_scheduler_failed()
+
+    def _run_loop(self) -> None:
         service = self._service
         clock = service.clock
         while not self._stop.is_set():
@@ -266,6 +280,7 @@ class PolytoeService:
         self._scheduler = Scheduler(self)
         self._games: dict[str, Game] = {}
         self._closed = False
+        self._scheduler_failed = False
         self._monotonic = clock.monotonic
 
     # ------------------------------------------------------------------
@@ -308,11 +323,34 @@ class PolytoeService:
             raise
         return service
 
-    def start(self) -> None:
-        """Start serving: run the deadline scheduler."""
+    def _mark_scheduler_failed(self) -> None:
+        with self._lock:
+            if not self._closed and not self._scheduler_failed:
+                self._scheduler_failed = True
+                self._notifier.publish()
+
+    @contextmanager
+    def _operation(self) -> Iterator[None]:
+        """Check lifecycle under the same lock as the entire storage operation."""
         with self._lock:
             if self._closed:
                 raise EngineError("service_closed", "the service is shutting down")
+            if self._scheduler_failed:
+                raise EngineError(
+                    "scheduler_failed", "deadline scheduler failed; reopen the service"
+                )
+            try:
+                yield
+            except Exception:
+                if self._scheduler.is_current():
+                    # Fail before unlocking: a queued request must not retry
+                    # the timer transaction that just rolled back.
+                    self._mark_scheduler_failed()
+                raise
+
+    def start(self) -> None:
+        """Start serving: run the deadline scheduler."""
+        with self._operation():
             self._scheduler.start()
 
     def shutdown(self) -> None:
@@ -322,7 +360,7 @@ class PolytoeService:
                 return
             self._closed = True
         # stop publishes to all polls, then joins the scheduler. Its last
-        # deadline read may still need the service lock and open storage.
+        # deadline read may still need the service lock to observe closure.
         self._scheduler.stop()
         with self._lock:
             self._storage.close()
@@ -356,9 +394,11 @@ class PolytoeService:
 
         ``name`` and ``labels`` are private (admin-only) and never enter
         events or public views. Invitations are one-time: only this response
-        carries the tokens; verifiers are what remains.
+        carries the tokens; verifiers are what remains. A due timeout commits
+        before testing the slot, even if creation then returns ``game_busy``.
         """
-        with self._lock:
+        with self._operation():
+            self.settle_due()
             if self._storage.unfinished_row() is not None:
                 raise EngineError(
                     "game_busy",
@@ -396,7 +436,7 @@ class PolytoeService:
 
     def admin_get_game(self, game_id: str | uuid.UUID) -> dict[str, Any]:
         """Admin game detail: public detail plus the private name and labels."""
-        with self._lock:
+        with self._operation():
             game_id = self._normalize_game_id(game_id)
             game = self._load_locked(game_id)
             self._settle_if_due_locked(game)
@@ -411,21 +451,21 @@ class PolytoeService:
         A due timeout settles before the pause decision and commits even
         when the pause itself is then rejected.
         """
-        with self._lock:
+        with self._operation():
             game = self._load_locked(self._normalize_game_id(game_id))
             self._act_locked(game, game.pause)
             return game.summary()
 
     def resume(self, game_id: str | uuid.UUID) -> dict[str, Any]:
         """Admin resume: same turn number, full fresh deadline."""
-        with self._lock:
+        with self._operation():
             game = self._load_locked(self._normalize_game_id(game_id))
             self._act_locked(game, game.resume)
             return game.summary()
 
     def terminate(self, game_id: str | uuid.UUID) -> dict[str, Any]:
         """Admin termination of any unfinished game (after any due timeout)."""
-        with self._lock:
+        with self._operation():
             game = self._load_locked(self._normalize_game_id(game_id))
             self._act_locked(game, game.terminate)
             return game.summary()
@@ -441,7 +481,7 @@ class PolytoeService:
         last join atomically starts play. Rejoining returns the current
         PlayerState (even if eliminated or terminal) without new events.
         """
-        with self._lock:
+        with self._operation():
             game_id, letter = self._resolve(token)
             game = self._load_locked(game_id)
             if not game.seats[letter].joined:
@@ -464,7 +504,7 @@ class PolytoeService:
         published even when the move is then rejected (timeout wins the race
         at the deadline).
         """
-        with self._lock:
+        with self._operation():
             letter, game = self._resolve_joined_seat(game_id, token)
             events = self._act_locked(
                 game, lambda now: game.move(letter, turn, x, y, now)
@@ -482,7 +522,7 @@ class PolytoeService:
         Only successful messages consume allowance; blank or oversized text
         is rejected without consuming anything.
         """
-        with self._lock:
+        with self._operation():
             letter, game = self._resolve_joined_seat(game_id, token)
             events = self._act_locked(game, lambda now: game.chat(letter, message, now))
             chat_event = next(e for e in events if e["type"] == "chat")
@@ -506,9 +546,7 @@ class PolytoeService:
         """
         offset = _require_int_in("offset", offset, 0, None)
         limit = _require_int_in("limit", limit, 1, LIST_LIMIT_MAX)
-        with self._lock:
-            if self._closed:
-                raise EngineError("service_closed", "the service is shutting down")
+        with self._operation():
             self.settle_due()
             rows = self._storage.list_rows(offset, limit + 1)
             games = [
@@ -519,28 +557,28 @@ class PolytoeService:
 
     def get_game(self, game_id: str | uuid.UUID) -> dict[str, Any]:
         """GET G: Summary plus config, players and result."""
-        with self._lock:
+        with self._operation():
             game = self._load_locked(self._normalize_game_id(game_id))
             self._settle_if_due_locked(game)
             return game.detail()
 
     def get_summary(self, game_id: str | uuid.UUID) -> dict[str, Any]:
         """Base Summary view (used by listings and by admin mutations)."""
-        with self._lock:
+        with self._operation():
             game = self._load_locked(self._normalize_game_id(game_id))
             self._settle_if_due_locked(game)
             return game.summary()
 
     def get_board(self, game_id: str | uuid.UUID) -> dict[str, Any]:
         """GET G/board: Summary plus width, height, win_length and board."""
-        with self._lock:
+        with self._operation():
             game = self._load_locked(self._normalize_game_id(game_id))
             self._settle_if_due_locked(game)
             return game.board_view()
 
     def get_me(self, game_id: str | uuid.UUID, token: str) -> dict[str, Any]:
         """GET G/me: PlayerState for the credential's joined seat (API.md)."""
-        with self._lock:
+        with self._operation():
             letter, game = self._resolve_joined_seat(game_id, token)
             self._settle_if_due_locked(game)
             return game.player_state(letter)
@@ -575,9 +613,7 @@ class PolytoeService:
             # Shutdown either precedes the locked check or changes this
             # version before the poll can sleep.
             version = self._notifier.version()
-            with self._lock:
-                if self._closed:
-                    raise EngineError("service_closed", "the service is shutting down")
+            with self._operation():
                 game = self._load_locked(game_id)
                 if after > game.last_event_id:
                     raise EngineError(
@@ -615,7 +651,7 @@ class PolytoeService:
         The read happens under the service lock so it can never observe a
         deadline written by a transaction that later rolls back.
         """
-        with self._lock:
+        with self._operation():
             text = self._storage.earliest_deadline()
             return eng.parse_ts(text) if text is not None else None
 
@@ -625,7 +661,7 @@ class PolytoeService:
         Re-reads fresh committed state per game inside the write path, so
         stale timer wakes commit nothing. Returns how many games settled.
         """
-        with self._lock:
+        with self._operation():
             row = self._storage.unfinished_row()
             if row is None or row["phase"] != ACTIVE:
                 return 0

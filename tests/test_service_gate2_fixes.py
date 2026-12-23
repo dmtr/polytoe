@@ -163,10 +163,12 @@ class TestShutdown:
         def last_read():
             reading.set()
             assert service._scheduler._stop.wait(5)
-            # Even after stop is signaled, this read needs the service lock.
-            result = deadline()
+            # Even after stop is signaled, this read needs the service lock
+            # to observe closure without touching storage.
+            with pytest.raises(EngineError) as error:
+                deadline()
+            assert error.value.code == "service_closed"
             finished.set()
-            return result
 
         def checked_close():
             assert finished.is_set()
@@ -220,17 +222,31 @@ class TestShutdown:
                 poll.result(timeout=5)
             assert error.value.code == "service_closed"
 
-    def test_shutdown_before_listing_acquires_lock(self, service):
-        fresh_waiting(service)
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            "list_games",
+            "get_game",
+            "get_me",
+            "create_game",
+            "settle_due",
+            "earliest_deadline",
+        ],
+    )
+    def test_shutdown_before_request_acquires_lock(self, service, operation):
+        game_id, seats = seated_and_joined(service)
+        args = {"get_game": (game_id,), "get_me": (game_id, seats["A"])}
         reached = threading.Event()
         service._lock = LockProbe(service._lock, on_contention=reached.set)
         with ThreadPoolExecutor(max_workers=1) as pool:
             with service._lock:
-                listing = pool.submit(service.list_games)
+                request = pool.submit(
+                    getattr(service, operation), *args.get(operation, ())
+                )
                 assert reached.wait(5)
                 service.shutdown()
             with pytest.raises(EngineError) as error:
-                listing.result(timeout=5)
+                request.result(timeout=5)
             assert error.value.code == "service_closed"
 
     def test_shutdown_cannot_split_listing_after_settlement(self, service, monkeypatch):
@@ -647,6 +663,44 @@ class TestAtomicDecisions:
 
 
 class TestTimeoutFirstAdmin:
+    def test_create_commits_timeout_even_when_slot_stays_busy(self, service):
+        game_id, _ = seated_and_joined(service)
+        storage = service._storage
+        head = storage.game_row(game_id)["last_event_id"]
+        service.clock.advance(120)
+        version = service.notifier.version()
+        with pytest.raises(EngineError) as info:
+            service.create_game()
+        assert info.value.code == "game_busy"
+        assert service.notifier.version() == version + 1
+        assert storage.unfinished_row()["game_id"] == game_id
+        assert storage.game_row(game_id)["current_player"] == "B"
+        assert [e["type"] for e in storage.event_payloads(game_id)[head:]] == [
+            "turn_timeout",
+            "turn_started",
+        ]
+
+    def test_create_takes_slot_freed_by_due_elimination(self, service):
+        game_id, _ = seated_and_joined(service, max_consecutive_timeouts=1)
+        service.clock.advance(120)
+        assert service.settle_due() == 1  # A eliminated; B and C remain
+        storage = service._storage
+        head = storage.game_row(game_id)["last_event_id"]
+        service.clock.advance(120)
+        version = service.notifier.version()
+        created = service.create_game()["game"]
+        assert service.notifier.version() == version + 2
+        assert created["status"] == "waiting"
+        assert storage.unfinished_row()["game_id"] == created["game_id"] != game_id
+        assert storage.game_row(game_id)["phase"] == "finished"
+        events = storage.event_payloads(game_id)[head:]
+        assert [e["type"] for e in events] == [
+            "turn_timeout",
+            "player_eliminated",
+            "game_finished",
+        ]
+        assert events[-1]["winner"] == "C"
+
     def test_due_timeout_settles_before_rejected_pause(self, service):
         game_id, tokens = seated_and_joined(service, max_consecutive_timeouts=1)
         service.clock.advance(120)
@@ -692,6 +746,75 @@ class TestMeAuthorization:
 
 
 class TestSchedulerCommits:
+    def test_failed_timer_rolls_back_wakes_poll_and_stops_serving(
+        self, service, monkeypatch
+    ):
+        game_id, _ = seated_and_joined(service)
+        storage = service._storage
+        head = storage.game_row(game_id)["last_event_id"]
+        version = service.notifier.version()
+        waiting = threading.Event()
+        staged = threading.Event()
+        queued = threading.Event()
+        attempts = []
+        wait = service.notifier.wait_for_change
+
+        def bounded_wait(since, timeout):
+            assert timeout is not None  # only the poll should reach a wait
+            waiting.set()
+            changed = wait(since, min(timeout, 5))
+            assert changed != since, "scheduler failure did not wake the poll"
+            return changed
+
+        def fail_once():
+            attempts.append(
+                (threading.current_thread(), storage.game_row(game_id)["last_event_id"])
+            )
+            if len(attempts) == 1:
+                queued.clear()  # ignore scheduler contention during start()
+                staged.set()
+                assert queued.wait(5)
+                raise OSError("injected timer failure")
+
+        monkeypatch.setattr(service.notifier, "wait_for_change", bounded_wait)
+        service._lock = LockProbe(service._lock, on_contention=queued.set)
+        storage._before_commit = fail_once
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            poll = pool.submit(service.events_page, game_id, after=head, timeout=60)
+            assert waiting.wait(5)
+            # Start the scheduler overdue without a clock notification: only
+            # the failure itself can wake the poll, not a fake-time advance.
+            monkeypatch.setattr(
+                service.clock, "now", lambda: T0 + dt.timedelta(seconds=120)
+            )
+            service.start()
+            assert staged.wait(5)
+            with pytest.raises(EngineError) as error:
+                service.get_game(game_id)
+            assert error.value.code == "scheduler_failed"
+            with pytest.raises(EngineError) as error:
+                poll.result(timeout=5)
+            assert error.value.code == "scheduler_failed"
+        thread = service._scheduler._thread
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert queued.is_set()
+        with pytest.raises(EngineError) as error:
+            service.start()
+        assert error.value.code == "scheduler_failed"
+        assert service.notifier.version() == version + 1
+        assert attempts == [(thread, head + 2)]
+        assert game_id not in service._games
+        assert storage.game_row(game_id)["last_event_id"] == head
+        assert len(storage.event_payloads(game_id)) == head
+        service.shutdown()
+        with PolytoeService.open(service.data_dir, clock=FakeClock(T0)) as reopened:
+            assert reopened.get_summary(game_id)["status"] == "paused"
+            assert (
+                reopened.events_page(game_id, after=head)["events"][0]["type"]
+                == "game_paused"
+            )
+
     def test_scheduler_settles_without_any_settling_read(self, tmp_path):
         clock = FakeClock(T0)
         service = PolytoeService.open(tmp_path / "d", clock=clock)
