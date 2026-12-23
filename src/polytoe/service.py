@@ -62,10 +62,10 @@ from pathlib import Path
 from typing import Any, Self
 
 from . import engine as eng
-from .auth import ensure_admin_token, new_token, tokens_equal, verifier_for
+from .auth import ensure_admin_token, is_token, new_token, tokens_equal, verifier_for
 from .clock import Clock, FakeClock, SystemClock
 from .config import GameConfig
-from .engine import ACTIVE, FINISHED, PAUSED, TERMINATED, WAITING, Game, format_ts
+from .engine import ACTIVE, FINISHED, PAUSED, TERMINATED, Game, format_ts
 from .errors import EngineError
 from .storage import Storage, dumps
 
@@ -344,7 +344,7 @@ class PolytoeService:
 
     def verify_admin(self, token: Any) -> bool:
         """Constant-time admin bearer check (admin listener only)."""
-        if not isinstance(token, str):
+        if not is_token(token):
             return False
         return tokens_equal(token, self.admin_token)
 
@@ -446,7 +446,7 @@ class PolytoeService:
         with self._lock:
             game_id, letter = self._resolve(token)
             game = self._load_locked(game_id)
-            if game.phase == WAITING and not game.seats[letter].joined:
+            if not game.seats[letter].joined:
                 self._act_locked(game, lambda now: game.join(letter, now))
             elif game.phase == ACTIVE:
                 self._act_locked(game)
@@ -467,8 +467,7 @@ class PolytoeService:
         at the deadline).
         """
         with self._lock:
-            letter, game_id = self._resolve_seat(game_id, token)
-            game = self._load_locked(game_id)
+            letter, game = self._resolve_joined_seat(game_id, token)
             events = self._act_locked(
                 game, lambda now: game.move(letter, turn, x, y, now)
             )
@@ -486,8 +485,7 @@ class PolytoeService:
         is rejected without consuming anything.
         """
         with self._lock:
-            letter, game_id = self._resolve_seat(game_id, token)
-            game = self._load_locked(game_id)
+            letter, game = self._resolve_joined_seat(game_id, token)
             events = self._act_locked(game, lambda now: game.chat(letter, message, now))
             chat_event = next(e for e in events if e["type"] == "chat")
             # Built under the lock, like the move response.
@@ -538,11 +536,8 @@ class PolytoeService:
     def get_me(self, game_id: str | uuid.UUID, token: str) -> dict[str, Any]:
         """GET G/me: PlayerState for the credential's joined seat (API.md)."""
         with self._lock:
-            letter, game_id = self._resolve_seat(game_id, token)
-            game = self._load_locked(game_id)
+            letter, game = self._resolve_joined_seat(game_id, token)
             self._settle_if_due_locked(game)
-            if not game.seats[letter].joined:
-                raise EngineError("not_joined", "this seat has not joined the game")
             return game.player_state(letter)
 
     # ------------------------------------------------------------------
@@ -625,15 +620,12 @@ class PolytoeService:
         Re-reads fresh committed state per game inside the write path, so
         stale timer wakes commit nothing. Returns how many games settled.
         """
-        settled = 0
         with self._lock:
-            for row in self._storage.unfinished_rows():
-                if row["phase"] != ACTIVE:
-                    continue
-                game = self._load_locked(row["game_id"])
-                if self._act_locked(game):
-                    settled += 1
-        return settled
+            row = self._storage.unfinished_row()
+            if row is None or row["phase"] != ACTIVE:
+                return 0
+            game = self._load_locked(row["game_id"])
+            return 1 if self._act_locked(game) else 0
 
     # ------------------------------------------------------------------
     # Internal write/read machinery
@@ -646,9 +638,8 @@ class PolytoeService:
     def _restart_pause(self) -> None:
         """Pause any active match before timers or requests are served."""
         with self._lock:
-            for row in self._storage.unfinished_rows():
-                if row["phase"] != ACTIVE:
-                    continue
+            row = self._storage.unfinished_row()
+            if row is not None and row["phase"] == ACTIVE:
                 game = self._load_locked(row["game_id"])
                 self._act_locked(
                     game, partial(game.pause, reason="restart"), settle=False
@@ -664,7 +655,7 @@ class PolytoeService:
 
     def _resolve(self, token: Any) -> tuple[str, str]:
         """Credential -> (game_id, letter); never trust a submitted letter."""
-        if not isinstance(token, str) or not token:
+        if not is_token(token):
             raise EngineError(
                 "invalid_credential", "a seat bearer credential is required"
             )
@@ -673,13 +664,16 @@ class PolytoeService:
             raise EngineError("invalid_credential", "unknown credential")
         return found
 
-    def _resolve_seat(self, game_id: Any, token: Any) -> tuple[str, str]:
-        """(letter, game_id) after wrong-game rejection."""
+    def _resolve_joined_seat(self, game_id: Any, token: Any) -> tuple[str, Game]:
+        """Authorize /me, moves and chat before checking the game phase."""
         wanted = self._normalize_game_id(game_id)
         token_game, letter = self._resolve(token)
         if token_game != wanted:
             raise EngineError("wrong_game", "credential belongs to a different game")
-        return letter, wanted
+        game = self._load_locked(wanted)
+        if not game.seats[letter].joined:
+            raise EngineError("not_joined", "this seat has not joined the game")
+        return letter, game
 
     def _load_locked(self, game_id: str) -> Game:
         """Cached game, or a fresh replay of the committed stream.
@@ -701,8 +695,10 @@ class PolytoeService:
 
     def _verify_projection(self, game: Game, row: Any) -> None:
         """Replay parity: the fold must equal the persisted projection."""
-        game_id = str(game.game_id)
+        game_id = row["game_id"]
         problems: list[str] = []
+        if game_id != str(game.game_id):
+            problems.append("game_id mismatch")
         if row["config_json"] != dumps(game.config.to_dict()):
             problems.append("config mismatch")
         if eng.parse_ts(row["created_at"]) != game.created_at:
@@ -738,6 +734,8 @@ class PolytoeService:
         if row["outcome_json"] != outcome:
             problems.append("outcome mismatch")
         seats = {r["letter"]: r for r in self._storage.seat_rows(game_id)}
+        if seats.keys() - game.seats.keys():
+            problems.append("unexpected seats")
         for letter in sorted(game.seats):
             seat_row = seats.get(letter)
             if seat_row is None:

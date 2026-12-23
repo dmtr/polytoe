@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import sqlite3
 
 import pytest
@@ -10,6 +11,7 @@ from conftest import T0, small_config, started
 from polytoe.clock import FakeClock
 from polytoe.errors import EngineError
 from polytoe.service import PolytoeService
+from polytoe.storage import Storage
 
 
 def make(service, **overrides):
@@ -29,7 +31,75 @@ def me_views(svc, game_id, tokens):
     return views
 
 
+class TestStorageSetup:
+    @pytest.mark.parametrize("failure", ["schema", "migration"])
+    def test_setup_failure_closes_raw_connection(
+        self, tmp_path, clock, monkeypatch, failure
+    ):
+        conn = sqlite3.connect(tmp_path / "polytoe.db", isolation_level=None)
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", lambda *args, **kwargs: conn)
+            if failure == "schema":
+                patch.setattr("polytoe.storage.SCHEMA", "INVALID SQL")
+            else:
+
+                def fail_migration(connection):
+                    raise sqlite3.OperationalError("migration failed")
+
+                patch.setattr(
+                    Storage, "_migrate_created_at", staticmethod(fail_migration)
+                )
+            with pytest.raises(sqlite3.OperationalError):
+                PolytoeService.open(tmp_path, clock=clock)
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+        # The outer service also released the directory lock.
+        PolytoeService.open(tmp_path, clock=clock).shutdown()
+
+    def test_deadline_uses_unfinished_game_index(self, service):
+        old, _ = make(service)
+        service.terminate(old)
+        assert service.earliest_deadline() is None
+        game_id, _ = started(service)
+        conn = service._storage._conn
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            assert service.earliest_deadline() is not None
+        finally:
+            conn.set_trace_callback(None)
+        (lookup,) = statements
+        plan = conn.execute("EXPLAIN QUERY PLAN " + lookup)
+        assert any("games_one_unfinished" in row["detail"] for row in plan)
+        service.pause(game_id)
+        assert service.earliest_deadline() is None
+
+
 class TestReplayParity:
+    def test_replay_of_otherwise_identical_game_rejected(self, service):
+        # Both games share the same creation time, settings, seats and outcome.
+        first, _ = make(service)
+        service.terminate(first)
+        second, _ = make(service)
+        service.terminate(second)
+        service._storage._conn.execute(
+            "UPDATE events SET payload_json = REPLACE(payload_json, ?, ?) "
+            "WHERE game_id = ? AND id = 1",
+            (second, first, second),
+        )
+        service._games.clear()
+        with pytest.raises(RuntimeError, match="game_id mismatch"):
+            service.get_game(second)
+        assert second not in service._games
+
+    def test_extra_projected_seat_rejected(self, service):
+        game_id, _ = make(service)
+        service._storage.insert_seat(game_id, "D", secrets.token_hex(32))
+        service._games.clear()
+        with pytest.raises(RuntimeError, match="unexpected seats"):
+            service.get_game(game_id)
+        assert game_id not in service._games
+
     def test_reopen_reproduces_views(self, tmp_path, clock):
         service = PolytoeService.open(tmp_path / "d", clock=clock)
         try:

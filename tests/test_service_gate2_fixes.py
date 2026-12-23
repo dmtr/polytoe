@@ -291,34 +291,59 @@ class TestShutdown:
 
 
 class TestAdminTokenFailClosed:
-    def test_partial_token_file_rejected_and_lock_released(self, tmp_path):
-        data_dir = tmp_path / "d"
-        data_dir.mkdir()
-        token_path = data_dir / TOKEN_FILENAME
-        token_path.write_text("   \n")  # a crash-truncated (whitespace) file
-        token_path.chmod(0o600)
+    @pytest.mark.parametrize(
+        "damage",
+        [
+            pytest.param(lambda raw: b"   \n", id="whitespace"),
+            pytest.param(lambda raw: raw[:-1], id="truncated"),
+            pytest.param(lambda raw: raw[:8] + b"\n", id="fragment"),
+            pytest.param(lambda raw: b"x" + raw[1:], id="wrong-prefix"),
+            pytest.param(lambda raw: raw[:-2] + b"+" + raw[-1:], id="alphabet"),
+            pytest.param(lambda raw: raw[:-1] + b"B", id="noncanonical"),
+            pytest.param(lambda raw: raw[:-1] + b"\xff", id="non-ascii"),
+            pytest.param(lambda raw: raw + b" ", id="trailing-space"),
+            pytest.param(lambda raw: raw + b"\n" + raw, id="two-values"),
+        ],
+    )
+    def test_malformed_file_rejected_and_lock_released(self, tmp_path, clock, damage):
+        PolytoeService.open(tmp_path, clock=clock).shutdown()
+        path = tmp_path / TOKEN_FILENAME
+        original = path.read_bytes()
+        path.write_bytes(damage(original.rstrip()))
         with pytest.raises(EngineError) as info:
-            PolytoeService.open(data_dir, clock=FakeClock(T0))
+            PolytoeService.open(tmp_path, clock=clock)
         assert info.value.code == "invalid_credential"
+        if (
+            info.value.message != "admin token file is empty or malformed"
+            or info.value.details
+        ):
+            pytest.fail("unexpected details in credential error")
         # The failed startup released the process lock: a retry opens.
-        token_path.write_text("pt_retry_0123456789abcdef\n")
-        token_path.chmod(0o600)
-        service = PolytoeService.open(data_dir, clock=FakeClock(T0))
+        path.write_bytes(original)
+        service = PolytoeService.open(tmp_path, clock=clock)
         try:
-            assert service.verify_admin("pt_retry_0123456789abcdef")
+            assert service.verify_admin(original.decode().strip())
             assert not service.verify_admin("")
         finally:
             service.shutdown()
 
-    def test_permissive_token_file_mode_rejected(self, tmp_path):
-        data_dir = tmp_path / "d"
-        data_dir.mkdir()
-        token_path = data_dir / TOKEN_FILENAME
-        token_path.write_text("pt_permissive_0123456789abcdef\n")
-        token_path.chmod(0o644)
+    def test_permissive_token_file_mode_rejected(self, tmp_path, clock):
+        PolytoeService.open(tmp_path, clock=clock).shutdown()
+        (tmp_path / TOKEN_FILENAME).chmod(0o644)
         with pytest.raises(EngineError) as info:
-            PolytoeService.open(data_dir, clock=FakeClock(T0))
+            PolytoeService.open(tmp_path, clock=clock)
         assert info.value.code == "invalid_credential"
+
+    def test_leftover_temp_file_published_owner_only(self, tmp_path, clock):
+        tmp = tmp_path / (TOKEN_FILENAME + ".tmp")
+        tmp.touch()
+        tmp.chmod(0o644)
+        service = PolytoeService.open(tmp_path, clock=clock)
+        try:
+            assert not tmp.exists()
+            assert (tmp_path / TOKEN_FILENAME).stat().st_mode & 0o777 == 0o600
+        finally:
+            service.shutdown()
 
     def test_failed_restart_pause_unwinds_lock_and_storage(self, tmp_path):
         clock = FakeClock(T0)

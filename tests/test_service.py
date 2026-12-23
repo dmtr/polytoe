@@ -96,6 +96,32 @@ class TestJoin:
             assert again == first
         assert service.get_game(game_id)["players_joined"] == 1
 
+    def test_terminated_lobby_allows_only_rejoins(self, service):
+        game_id, seats = make(service)
+        service.join(seats["A"])
+        terminal = service.terminate(game_id)
+        with pytest.raises(EngineError) as info:
+            service.join(seats["B"])
+        assert info.value.code == "invalid_state"
+        assert service.join(seats["A"]) == service.get_me(game_id, seats["A"])
+        assert service.get_summary(game_id) == terminal
+
+    @pytest.mark.parametrize("terminated", [False, True])
+    def test_protected_calls_require_join_before_phase_check(self, service, terminated):
+        game_id, seats = make(service)
+        if terminated:
+            service.terminate(game_id)
+        before = service.get_summary(game_id)
+        for call, args in (
+            (service.get_me, ()),
+            (service.move, (1, 0, 0)),
+            (service.send_chat, ("hello",)),
+        ):
+            with pytest.raises(EngineError) as info:
+                call(game_id, seats["A"], *args)
+            assert info.value.code == "not_joined"
+        assert service.get_summary(game_id) == before
+
     def test_rejoin_after_terminal_returns_state(self, service):
         game_id, tokens = make(service)
         for token in tokens.values():
@@ -111,14 +137,20 @@ class TestJoin:
         assert state["status"] == "finished"
         assert state["is_my_turn"] is False
 
-    def test_unknown_and_empty_credentials(self, service):
-        make(service)
-        with pytest.raises(EngineError) as info:
-            service.join("pt_not-a-real-credential")
-        assert info.value.code == "invalid_credential"
-        with pytest.raises(EngineError) as info:
-            service.join("")
-        assert info.value.code == "invalid_credential"
+    def test_rejoin_after_elimination_does_not_reset_seat(self, service):
+        game_id, seats = started(service, max_consecutive_timeouts=1)
+        service.clock.advance(120)
+        before = service.get_me(game_id, seats["A"])
+        assert before["eliminated"] is True
+        assert service.join(seats["A"]) == before
+
+    def test_malformed_and_empty_credentials(self, service):
+        issued = service.create_game()["invitations"][0]["token"]
+        for invalid in (issued[:-1], issued + "\n", issued + "\ud800", ""):
+            with pytest.raises(EngineError) as info:
+                service.join(invalid)
+            assert info.value.code == "invalid_credential"
+            assert not service.verify_admin(invalid)
 
 
 class TestMoves:
@@ -167,6 +199,7 @@ class TestMoves:
 
     def test_move_on_waiting_game_rejected(self, service):
         game_id, tokens = make(service)
+        service.join(tokens["A"])
         with pytest.raises(EngineError) as info:
             service.move(game_id, tokens["A"], 1, 0, 0)
         assert info.value.code == "invalid_state"
@@ -227,6 +260,7 @@ class TestChat:
 
     def test_chat_only_in_active_play(self, service):
         game_id, tokens = make(service)
+        service.join(tokens["A"])
         with pytest.raises(EngineError) as info:
             service.send_chat(game_id, tokens["A"], "hello?")
         assert info.value.code == "invalid_state"
@@ -271,7 +305,10 @@ class TestAdmin:
         try:
             assert reopened.admin_token == token
             assert reopened.verify_admin(token)
-            assert not reopened.verify_admin("pt_wrong")
+            with pytest.raises(EngineError) as info:
+                reopened.join(token)
+            assert info.value.code == "invalid_credential"
+            assert not reopened.verify_admin(token[:-1])
             assert not reopened.verify_admin(None)
         finally:
             reopened.shutdown()

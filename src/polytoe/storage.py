@@ -30,11 +30,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from .engine import Game, format_ts
+from .engine import ACTIVE, Game, format_ts
 
-UNFINISHED_PHASES = ("waiting", "active", "paused")
+# SQLite can use the partial index when the lookup matches its predicate.
+UNFINISHED_PREDICATE = "phase IN ('waiting', 'active', 'paused')"
 
-SCHEMA = """
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS games (
   game_id TEXT PRIMARY KEY,
   config_json TEXT NOT NULL,
@@ -76,7 +77,7 @@ CREATE TABLE IF NOT EXISTS marks (
 );
 DROP INDEX IF EXISTS games_one_unfinished;
 CREATE UNIQUE INDEX IF NOT EXISTS games_one_unfinished
-  ON games ((+ 'unfinished')) WHERE phase IN ('waiting', 'active', 'paused');
+  ON games ((+ 'unfinished')) WHERE {UNFINISHED_PREDICATE};
 DROP INDEX IF EXISTS marks_by_turn;
 CREATE UNIQUE INDEX IF NOT EXISTS marks_by_turn ON marks (game_id, turn);
 CREATE INDEX IF NOT EXISTS seats_by_verifier ON seats (verifier);
@@ -160,13 +161,17 @@ class Storage:
             check_same_thread=False,
             isolation_level=None,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.executescript(SCHEMA)
-        cls._migrate_created_at(conn)
-        return cls(conn, before_commit=before_commit)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.executescript(SCHEMA)
+            cls._migrate_created_at(conn)
+            return cls(conn, before_commit=before_commit)
+        except BaseException:
+            conn.close()
+            raise
 
     @staticmethod
     def _migrate_created_at(conn: sqlite3.Connection) -> None:
@@ -373,24 +378,15 @@ class Storage:
 
     def unfinished_row(self) -> sqlite3.Row | None:
         return self._conn.execute(
-            "SELECT * FROM games WHERE phase IN (?, ?, ?) ORDER BY created_at LIMIT 1",
-            UNFINISHED_PHASES,
+            f"SELECT * FROM games WHERE {UNFINISHED_PREDICATE}"
         ).fetchone()
 
-    def unfinished_rows(self) -> list[sqlite3.Row]:
-        return list(
-            self._conn.execute(
-                "SELECT * FROM games WHERE phase IN (?, ?, ?) ORDER BY created_at",
-                UNFINISHED_PHASES,
-            )
-        )
-
     def earliest_deadline(self) -> str | None:
-        """Minimum due-time across active games (None when no clock runs)."""
-        return self._conn.execute(
-            "SELECT MIN(turn_deadline) FROM games "
-            "WHERE phase = 'active' AND turn_deadline IS NOT NULL"
-        ).fetchone()[0]
+        """Only the single unfinished game can have a running clock."""
+        row = self.unfinished_row()
+        return (
+            row["turn_deadline"] if row is not None and row["phase"] == ACTIVE else None
+        )
 
     def list_rows(self, offset: int, limit: int) -> list[sqlite3.Row]:
         """Newest game rows first, for the public listing."""
