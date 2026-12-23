@@ -181,6 +181,43 @@ class TestReplayParity:
 
 
 class TestHistoricalReads:
+    @pytest.mark.parametrize("reader", ["list_games", "events_page"])
+    def test_read_settling_final_timeout_evicts_recovered_game(
+        self, service, clock, monkeypatch, reader
+    ):
+        game_id, _ = started(service, max_consecutive_timeouts=1)
+        clock.advance(120)
+        assert service.settle_due() == 1  # A eliminated; B is next.
+        head = service.get_summary(game_id)["last_event_id"]
+        clock.advance(120)
+
+        def fail_commit():
+            raise OSError("injected rollback")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service._storage, "_before_commit", fail_commit)
+            with pytest.raises(OSError, match="injected rollback"):
+                service.settle_due()
+        assert game_id not in service._games
+        assert service._storage.game_row(game_id)["last_event_id"] == head
+
+        version = service.notifier.version()
+        if reader == "list_games":
+            summary = service.list_games()["games"][0]
+            assert summary["status"] == "finished"
+            assert summary["last_event_id"] == head + 3
+        else:
+            page = service.events_page(game_id, after=head)
+            assert [event["type"] for event in page["events"]] == [
+                "turn_timeout",
+                "player_eliminated",
+                "game_finished",
+            ]
+            assert page["last_event_id"] == head + 3
+        assert service.notifier.version() == version + 1
+        assert service._storage.game_row(game_id)["phase"] == "finished"
+        assert game_id not in service._games
+
     def test_cold_summaries_and_pages_match_public_history(
         self, service, clock, monkeypatch
     ):

@@ -895,6 +895,8 @@ class PolytoeService:
             self._games.pop(game_id, None)
             raise
         if events:
+            if game.phase in (FINISHED, TERMINATED):
+                self._games.pop(game_id, None)
             self._notifier.publish()
         if rejection is not None:
             raise rejection
