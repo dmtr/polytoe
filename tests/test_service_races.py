@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from concurrent import futures
 from functools import partial
 from queue import Queue
 
@@ -23,23 +24,21 @@ def make(service, **overrides):
 def run_concurrently(*actions):
     """Start the actions together and propagate worker failures to pytest."""
     barrier = threading.Barrier(len(actions))
-    failures = []
 
     def run(action):
-        try:
-            barrier.wait(timeout=5)
-            action()
-        except Exception as error:
-            failures.append(error)
+        barrier.wait(timeout=5)
+        action()
 
-    threads = [threading.Thread(target=run, args=(action,)) for action in actions]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=5)
-        assert not thread.is_alive()
-    if failures:
-        raise failures[0]
+    pool = futures.ThreadPoolExecutor(max_workers=len(actions))
+    try:
+        jobs = [pool.submit(run, action) for action in actions]
+        done, pending = futures.wait(jobs, timeout=5)
+        assert not pending
+        for job in done:
+            job.result(timeout=0)
+    finally:
+        # A context manager would join indefinitely on a failed race.
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 class TestConcurrentActions:
