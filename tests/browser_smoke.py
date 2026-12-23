@@ -801,6 +801,10 @@ def run_browser(executable):
                         "() => !document.querySelector('#invitations-panel').hidden",
                         timeout=15000,
                     )
+                    wait_for(
+                        apage,
+                        "() => document.querySelector('#current').textContent.includes('second game') && document.querySelector('#current').textContent.includes('0/9 moves')",
+                    )
                     check(
                         "authenticated create with name, labels and nine settings works",
                         apage.locator("#invitations .inv-row").count() == 3
@@ -981,6 +985,10 @@ def run_browser(executable):
                     wait_for(
                         cold,
                         "() => document.querySelector('#board-wrap').dataset.marks === '7'",
+                    )
+                    wait_for(
+                        cold,
+                        "() => document.querySelector('#parity').dataset.ok === 'true'",
                     )
                     check(
                         "cold terminal page starts at history end",
