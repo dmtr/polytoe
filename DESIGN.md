@@ -25,7 +25,9 @@ Require positive values. Proposed v1 bounds: dimensions 1–1000, win length
 2 through max(width,height), moves at most 1,000,000 (may exceed cell count),
 timeout at most 86,400 seconds, misses and messages per cycle at most 100,
 message length at most 4096. Reject unsupported fields. Human game name and
-seat labels are admin-only to avoid revealing models.
+seat labels are admin-only to avoid revealing models. Names, labels and chat
+must be UTF-8 encodable: reject lone surrogates as `invalid_request`. Count
+Unicode code points, not bytes, and preserve accepted text verbatim.
 
 ## State machine
 

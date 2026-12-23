@@ -123,6 +123,15 @@ def as_utc(now: dt.datetime, name: str = "now") -> dt.datetime:
     return now.astimezone(dt.UTC)
 
 
+def require_utf8(text: str, field: str) -> str:
+    """Reject unpaired surrogates that can survive JSON decoding."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise EngineError("invalid_request", f"{field} must be valid UTF-8") from None
+    return text
+
+
 def _require_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise EngineError("invalid_request", f"{name} must be a strict integer")
@@ -304,6 +313,7 @@ class Game:
                 "invalid_request",
                 f"message exceeds chat_max_length ({self.config.chat_max_length})",
             )
+        require_utf8(message, "message")
         self._require_active_phase()
         seat = self._seat(letter)
         if not seat.joined:

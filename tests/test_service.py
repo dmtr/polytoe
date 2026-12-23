@@ -71,6 +71,27 @@ class TestCreateGame:
         out = service.create_game(name="Rotated seats", labels={"A": "Model 1"})
         assert out["game"]["status"] == "waiting"
 
+    @pytest.mark.parametrize(
+        "metadata",
+        [
+            {"name": "x\ud800"},
+            {"labels": {"A": "x\udfff"}},
+            {"labels": {"\ud800": "x"}},
+        ],
+    )
+    def test_invalid_unicode_leaves_creation_slot_free(self, service, metadata):
+        with pytest.raises(EngineError) as info:
+            service.create_game(**metadata)
+        assert info.value.code == "invalid_request"
+        assert service.list_games()["games"] == []
+
+        name = "🌍" * 120
+        label = "🪐" * 120
+        out = service.create_game(name=name, labels={"A": label})
+        detail = service.admin_get_game(out["game"]["game_id"])
+        assert detail["name"] == name
+        assert detail["labels"]["A"] == label
+
 
 class TestJoin:
     def test_last_join_starts_turn_one_for_seat_a(self, service):
@@ -257,6 +278,25 @@ class TestChat:
         assert info.value.code == "invalid_request"
         out = service.send_chat(game_id, tokens["A"], "still here")
         assert out["chat_messages_remaining"] == 2
+
+    @pytest.mark.parametrize("message", ["x\ud800", "\udfffy"])
+    def test_invalid_unicode_does_not_append_or_charge_chat(self, service, message):
+        game_id, seats = started(service, chat_max_length=4, chat_messages_per_round=1)
+        before = service.get_me(game_id, seats["A"])
+        head = before["last_event_id"]
+        with pytest.raises(EngineError) as info:
+            service.send_chat(game_id, seats["A"], message)
+        assert info.value.code == "invalid_request"
+        assert service.get_me(game_id, seats["A"]) == before
+        assert service.events_page(game_id, after=head)["events"] == []
+
+        valid = " 🌍e\u0301"
+        out = service.send_chat(game_id, seats["A"], valid)
+        assert out["chat_messages_remaining"] == 0
+        assert out["chat"]["message"] == valid
+        service.terminate(game_id)
+        page = service.events_page(game_id, after=head, limit=1)
+        assert page["events"] == [out["chat"]]
 
     def test_chat_only_in_active_play(self, service):
         game_id, tokens = make(service)

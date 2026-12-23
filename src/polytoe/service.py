@@ -262,7 +262,7 @@ def _validate_name(name: Any) -> str:
             "invalid_request",
             "name must be a string of at most 120 characters",
         )
-    return name
+    return eng.require_utf8(name, "name")
 
 
 def _validate_labels(labels: Any, letters: tuple[str, ...]) -> dict[str, str]:
@@ -275,14 +275,14 @@ def _validate_labels(labels: Any, letters: tuple[str, ...]) -> dict[str, str]:
         if key not in letters:
             raise EngineError(
                 "invalid_request",
-                f"label key {key!r} is not a configured seat letter",
+                "label keys must be configured seat letters",
             )
         if not isinstance(value, str) or len(value) > MAX_NAME_LENGTH:
             raise EngineError(
                 "invalid_request",
                 "label values must be strings of at most 120 characters",
             )
-        result[key] = value
+        result[key] = eng.require_utf8(value, "label")
     return result
 
 
