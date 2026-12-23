@@ -398,7 +398,7 @@ class PolytoeService:
         before testing the slot, even if creation then returns ``game_busy``.
         """
         with self._operation():
-            self.settle_due()
+            self._settle_unfinished_locked()
             if self._storage.unfinished_row() is not None:
                 raise EngineError(
                     "game_busy",
@@ -662,11 +662,14 @@ class PolytoeService:
         stale timer wakes commit nothing. Returns how many games settled.
         """
         with self._operation():
-            row = self._storage.unfinished_row()
-            if row is None or row["phase"] != ACTIVE:
-                return 0
-            game = self._load_locked(row["game_id"])
-            return 1 if self._act_locked(game) else 0
+            return self._settle_unfinished_locked()
+
+    def _settle_unfinished_locked(self) -> int:
+        row = self._storage.unfinished_row()
+        if row is None or row["phase"] != ACTIVE:
+            return 0
+        game = self._load_locked(row["game_id"])
+        return 1 if self._act_locked(game) else 0
 
     # ------------------------------------------------------------------
     # Internal write/read machinery
