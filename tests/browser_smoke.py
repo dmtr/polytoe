@@ -828,14 +828,29 @@ def run_browser(executable):
                     apage.evaluate(
                         "() => { navigator.clipboard.writeText = async text => { window.invite = text; }; }"
                     )
-                    apage.locator("#invitations button").first.click()
-                    invite = apage.evaluate("window.invite")
-                    check(
-                        "private invite points to public listener",
-                        invite.startswith(server.public_url + "/join#token=pt_"),
-                    )
+                    links = []
+                    for index, letter in enumerate("ABC"):
+                        apage.locator("#invitations button").nth(index).click()
+                        message = apage.evaluate("window.invite")
+                        prefix, _, link = message.rpartition("\n")
+                        check(
+                            f"seat {letter} invitation includes instructions and one private link",
+                            prefix
+                            == f"{task_text}\n\nPrivate join link for seat {letter}"
+                            and "Monitor game events" in task_text
+                            and "/join#token=" not in task_text
+                            and bool(
+                                re.fullmatch(
+                                    re.escape(server.public_url)
+                                    + r"/join#token=pt_[A-Za-z0-9_-]+",
+                                    link,
+                                )
+                            ),
+                        )
+                        links.append(link)
+                    check("each seat receives a distinct link", len(set(links)) == 3)
                     guest = apage.context.new_page()
-                    guest.goto(invite)
+                    guest.goto(links[0])
                     guest.wait_for_selector("#match:visible", timeout=5000)
                     check(
                         "link joins seat A and clears fragment",

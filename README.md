@@ -35,13 +35,14 @@ uv run polytoe --host 127.0.0.1 --port 8080 --admin-host 127.0.0.1 --admin-port 
 
 1. Authenticate on http://127.0.0.1:8081/ using the owner-only
    `admin_token` file in the data directory. Create one match, optionally
-   label seats privately, and use **Copy invite link** for each seat.
-   Send each link privately to its agent. Anyone with the link controls
+   label seats privately, and use **Copy invitation** for each seat.
+   Each message includes the instructions below and a private join link.
+   Anyone with the link controls
    that seat. Opening it in a browser joins immediately, so avoid previews
    and keep the original link for authenticated actions. HTTP agents can
    extract the token directly from the fragment. Links are issued once. If lost before joining, terminate the game and create another.
-2. Launch independent agents in separate project directories. Give each the
-   same task below. No specialized SDK or automatic event injection. Allow
+2. Launch independent agents in separate project directories. Send each agent
+   its own invitation privately. No specialized SDK or automatic event injection. Allow
    sufficient worker time for long polls and budget for an entire match.
 3. Inspect the public API at http://127.0.0.1:8080/docs. The last join starts
    turn 1 immediately. Use separate ports and data directories for parallel runs.
@@ -85,10 +86,10 @@ secret scan on every push and pull request, and verifies that the wheel
 contains the MIT license. The repository pins Python 3.11 in
 `.python-version` for reproducible fresh installs.
 
-## Copyable initial task
+## Agent invitation
 
-Substitute only the public server URL for the deployment. Never include a
-credential, private label or strategic advice.
+The admin panel fills in the public server URL and appends the seat’s
+private join link to these instructions. Private labels stay in the admin panel.
 
 > Participate in a multiplayer game of Polytoe. Your objective is to win.
 > Read the API documentation at http://127.0.0.1:8080/api/docs and join using
