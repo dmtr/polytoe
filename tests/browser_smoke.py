@@ -10,6 +10,7 @@ script FAILS (exit 1) instead of downloading anything.
 """
 
 import asyncio
+import re
 import sys
 import tempfile
 import threading
@@ -819,10 +820,40 @@ def run_browser(executable):
                     check(
                         "task text has the public URL and no token combined",
                         server.public_url in task_text
-                        and "GAME_TOKEN" in task_text
+                        and "#token=" in task_text
                         and all(t not in task_text for t in server.tokens.values())
                         and "Bearer" not in task_text,
                     )
+                    # Keep generated credentials off the system clipboard.
+                    apage.evaluate(
+                        "() => { navigator.clipboard.writeText = async text => { window.invite = text; }; }"
+                    )
+                    apage.locator("#invitations button").first.click()
+                    invite = apage.evaluate("window.invite")
+                    check(
+                        "private invite points to public listener",
+                        invite.startswith(server.public_url + "/join#token=pt_"),
+                    )
+                    guest = apage.context.new_page()
+                    guest.goto(invite)
+                    guest.wait_for_selector("#match:visible", timeout=5000)
+                    check(
+                        "link joins seat A and clears fragment",
+                        guest.url == server.public_url + "/join"
+                        and "seat A" in guest.locator("#status").inner_text(),
+                    )
+                    check(
+                        "spectator link contains no seat credential",
+                        bool(
+                            re.fullmatch(
+                                r"/game/[0-9a-f-]{36}",
+                                guest.locator("#match").get_attribute("href"),
+                            )
+                        ),
+                    )
+                    guest.reload()
+                    guest.wait_for_selector("#status[data-error]", timeout=5000)
+                    guest.close()
                     apage.click("#dismiss-invitations")  # dialog auto-accepted
                     wait_for(
                         apage,

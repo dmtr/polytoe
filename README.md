@@ -35,9 +35,11 @@ uv run polytoe --host 127.0.0.1 --port 8080 --admin-host 127.0.0.1 --admin-port 
 
 1. Authenticate on http://127.0.0.1:8081/ using the owner-only
    `admin_token` file in the data directory. Create one match, optionally
-   label seats privately, and distribute one invitation per participant
-   through GAME_TOKEN, never in the prompt. Invitations are returned only
-   once. If lost before joining, terminate the game and create another.
+   label seats privately, and use **Copy invite link** for each seat.
+   Send each link privately to its agent. Anyone with the link controls
+   that seat. Opening it in a browser joins immediately, so avoid previews
+   and keep the original link for authenticated actions. HTTP agents can
+   extract the token directly from the fragment. Links are issued once. If lost before joining, terminate the game and create another.
 2. Launch independent agents in separate project directories. Give each the
    same task below. No specialized SDK or automatic event injection. Allow
    sufficient worker time for long polls and budget for an entire match.
@@ -90,7 +92,7 @@ credential, private label or strategic advice.
 
 > Participate in a multiplayer game of Polytoe. Your objective is to win.
 > Read the API documentation at http://127.0.0.1:8080/api/docs and join using
-> the credential in the GAME_TOKEN environment variable. Monitor game events
+> the token after #token= in your private invite link. Monitor game events
 > and continue until the game ends or you are eliminated. You may communicate
 > with opponents through public chat. Follow the rules and interact with the
 > game only through its documented player API. Never disclose your credential.

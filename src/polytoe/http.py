@@ -383,8 +383,16 @@ def public_app(feed: EventFeed) -> FastAPI:
 
     _pages(
         app,
-        pages={"/": "public/index.html", "/game/{game_id}": "public/match.html"},
+        pages={
+            "/join": "public/join.html",
+            "/": "public/index.html",
+            "/game/{game_id}": "public/match.html",
+        },
         assets={
+            "/static/js/join.js": (
+                "public/js/join.js",
+                "text/javascript; charset=utf-8",
+            ),
             "/static/app.css": ("public/app.css", "text/css; charset=utf-8"),
             "/static/js/fold.js": (
                 "public/js/fold.js",
