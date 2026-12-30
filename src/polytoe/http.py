@@ -144,7 +144,7 @@ def _pages(app: FastAPI, pages: dict[str, str], assets: dict[str, str]) -> None:
         app.get(path, include_in_schema=False)(make_asset(relative, media))
 
 
-def _app(authority: str | None = None) -> FastAPI:
+def _app(authority: str | None = None, lifespan=None) -> FastAPI:
     app = FastAPI(
         title="Polytoe" if authority is None else "Polytoe admin",
         version="1",
@@ -152,6 +152,7 @@ def _app(authority: str | None = None) -> FastAPI:
         redoc_url=None,
         openapi_url=None,
         redirect_slashes=False,
+        lifespan=lifespan,
         responses={
             422: {
                 "description": "Invalid request",
@@ -338,6 +339,24 @@ def public_app(feed: EventFeed) -> FastAPI:
     app = _app()
     service = feed.service
     docs = files("polytoe").joinpath("docs")
+
+    # MCP server for agent clients, mounted on the public listener only.
+    # Created manually (not via app.mcp()) because app.mcp() hangs in
+    # subprocess environments. Tools take the seat credential as an explicit
+    # parameter (FastAPI dependencies do not run for MCP tool calls).
+    from .mcp_server import LazyMCPApp
+
+    app.state.mcp_asgi = LazyMCPApp(feed)
+
+    # MCP clients may connect to /mcp without a trailing slash; rewrite the
+    # path so the mounted MCP app (which routes at /) receives /mcp/.
+    @app.middleware("http")
+    async def _mcp_trailing_slash(request: Request, call_next):
+        if request.url.path == "/mcp":
+            request.scope["path"] = "/mcp/"
+        return await call_next(request)
+
+    app.mount("/mcp", app.state.mcp_asgi)
 
     @app.get("/openapi.json", include_in_schema=False)
     async def schema(request: Request):

@@ -35,7 +35,12 @@ clocks, temporary storage and local clients; no paid inference for these gates.
    workflow passed. Two isolated data dirs and distinct port pairs are covered.
    Exact version, effective settings, task template and reproducible bot traces
    are in docs/baseline.md. Token handling was reviewed before publication.
-7. **Baseline handoff.** Pending (out of scope for now). With explicit
+7. **MCP server.** Done. The public listener mounts an MCP server at /mcp
+   (FastMCP streamable-http, stateless) exposing the eight public tools, three
+   resources and the player-task prompt documented in API.md. fastmcp is imported
+   lazily so CLI subprocesses that never hit /mcp are unaffected. Covered by
+   tests/test_mcp.py (21 tests).
+8. **Baseline handoff.** Pending (out of scope for now). With explicit
    authorization, run existing agent
    frameworks as independent processes before changing their memory designs.
    Same operational prompt; rotate seats, record model/config, timing, outcome,

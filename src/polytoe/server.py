@@ -72,7 +72,9 @@ async def listeners(
         stack.callback(service.shutdown)
         service.start()
         feed = EventFeed(service)
-        servers = (_Server(public_app(feed)), _Server(admin_app(feed, admin_address)))
+        pub_app = public_app(feed)
+        adm_app = admin_app(feed, admin_address)
+        servers = (_Server(pub_app), _Server(adm_app))
         async with asyncio.TaskGroup() as group:
             tasks = [
                 group.create_task(server.serve([sock]))
@@ -98,3 +100,6 @@ async def listeners(
                     await asyncio.gather(
                         *server.server_state.tasks, return_exceptions=True
                     )
+                mcp_lazy = getattr(pub_app.state, "mcp_asgi", None)
+                if mcp_lazy is not None:
+                    mcp_lazy.stop()

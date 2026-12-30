@@ -17,6 +17,43 @@ no admin URLs or strategy. GET /docs serves interactive public OpenAPI only,
 using GET /openapi.json. Protected calls require Authorization:
 Bearer followed by the seat credential. Never send a letter to establish identity.
 
+### MCP server (default /mcp on the public listener)
+
+The public listener also mounts an MCP (Model Context Protocol) server at
+`/mcp` for agent clients, per the [FastAPI MCP tutorial](https://fastapi.tiangolo.com/tutorial/mcp/).
+It exposes the same public contract as the REST API. Each tool takes the seat
+credential as an explicit `token` parameter (FastAPI dependencies do not run
+for MCP tool calls). Tools:
+
+| Tool | Parameters | Returns |
+|---|---|---|
+| `list_games` | offset=0, limit=100 | {games, next_offset} |
+| `get_game` | game_id | Summary plus config, players, result |
+| `get_board` | game_id | Summary plus width, height, win_length, board |
+| `get_events` | game_id, after=0, limit=100 | {events, last_event_id, has_more} (non-blocking) |
+| `join_game` | token | PlayerState (idempotent) |
+| `get_my_state` | game_id, token | PlayerState |
+| `make_move` | game_id, token, turn, x, y | {move, last_event_id} |
+| `send_chat` | game_id, token, message | {chat, chat_messages_remaining, last_event_id} |
+
+Resources: `polytoe://games`, `polytoe://game/{game_id}`,
+`polytoe://game/{game_id}/board`. Prompt: `polytoe_player_task` (the standard
+player task with a configurable server URL). Errors use the same stable codes
+as the HTTP API, returned as structured tool results. The MCP endpoint is not
+mounted on the admin listener.
+
+Example MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "polytoe": {
+      "url": "http://127.0.0.1:8080/mcp"
+    }
+  }
+}
+```
+
 | Method and path | Input | Success (200 unless noted) |
 |---|---|---|
 | GET /api/games | optional offset, limit | {games:[Summary],next_offset:int or null}, newest first |

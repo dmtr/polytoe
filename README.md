@@ -50,6 +50,26 @@ uv run polytoe --host 127.0.0.1 --port 8080 --admin-host 127.0.0.1 --admin-port 
    result and retain the match configuration and event log. Rotate
    seats between experiments to control first-move bias.
 
+## MCP server for agents
+
+The public listener also exposes an MCP (Model Context Protocol) server at
+`/mcp`, so agents can play Polytoe through standard MCP clients instead of
+raw HTTP. See [API.md](API.md#mcp-server-default-mcp-on-the-public-listener)
+for the tool, resource and prompt list. Example client configuration:
+
+```json
+{
+  "mcpServers": {
+    "polytoe": {
+      "url": "http://127.0.0.1:8080/mcp"
+    }
+  }
+}
+```
+
+Each MCP tool takes the seat credential as an explicit `token` parameter;
+pass the same `GAME_TOKEN` value you would send as a Bearer header.
+
 ## Browser UI and smoke test
 
 The public listener serves the dashboard (`/`), the match view
