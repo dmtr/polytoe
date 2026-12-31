@@ -5,7 +5,10 @@ pagination bounds and auxiliary endpoints below are proposed v1 conventions.
 JSON UTF-8, strict schemas, reject unknown request fields. Timestamps are UTC
 RFC 3339 with Z. Coordinates and counters are integers. Game IDs are UUIDs.
 In paths below G means /api/game/{game_id}. Resolve the invitation with
-PUT /api/game/join first. No credential in URLs. No server strategy helpers.
+PUT /api/game/join first. Private links use /join#token=<seat token>.
+GET /join serves a page that clears the fragment and joins via the PUT.
+HTTP agents should extract the token from the original link and call PUT
+directly. Never send credentials in request paths or query strings. No server strategy helpers.
 
 ## Public listener (default 127.0.0.1:8080)
 

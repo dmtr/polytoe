@@ -108,8 +108,8 @@ snapshot, without loading or caching full histories for either read.
 Local trusted processes, separate working directories and one invitation
 each. Server authenticates the bearer, never trusts a submitted letter.
 Separate authenticated admin listener; admin secrets and labels absent from
-public bundles, docs, chat metadata, errors, events and replay. No token in
-URLs, logs or task text. Proposed: first start creates owner-only admin token
+public bundles, docs, chat metadata, errors, events and replay. Only private seat invitations carry a token in a URL fragment.
+Keep tokens out of request URLs, logs and the shared task template. Proposed: first start creates owner-only admin token
 file; issue player tokens once on creation, retain only verifiers. Losing an
 unclaimed invitation requires terminating and recreating v1 game. Make this
 clear before closing issuance UI. Never share credentials in browser storage.

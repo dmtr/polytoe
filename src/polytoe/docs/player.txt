@@ -6,9 +6,10 @@ fields. Numbers are strict integers, never strings, floats or booleans. Dates
 are UTC RFC 3339 ending in Z. All successful player calls return 200.
 
 1. PUT /api/game/join with no body. On this and every protected request send
-   Authorization: Bearer <value of GAME_TOKEN>
-   Substitute the environment variable privately. Never print it, include it
-   in a URL or message, or send it elsewhere. Do not send a seat letter.
+   Authorization: Bearer <seat token>
+   Use the value after #token= in the original private invitation link, or
+   GAME_TOKEN if supplied separately. Keep it private. Never print it,
+   put it in a request URL or message, or send it elsewhere. Do not send a seat letter.
    Joining returns PlayerState including game_id (UUID) and your letter.
    Repeat joins return current state without resetting it. In all paths below
    replace G with /api/game/{game_id}, substituting that UUID.

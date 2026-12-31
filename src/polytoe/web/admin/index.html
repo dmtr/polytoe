@@ -65,7 +65,7 @@
         <label>Game name (private, optional, ≤120 chars)
           <input type="text" id="f-name" maxlength="120">
         </label>
-        <label>Public listener URL used in the task text
+        <label>Public listener URL for invitation links and task text
           <input type="text" id="f-public-url" value="http://127.0.0.1:8080">
         </label>
         <fieldset><legend>Seat labels (private, optional, ≤120 chars each)</legend>
@@ -81,13 +81,12 @@
 
     <section class="panel" id="invitations-panel" hidden>
       <h2>One-time invitations</h2>
-      <p class="warn">Each token is shown only once and is never retrievable
-      afterwards. If one is lost before the seat joins, terminate the game and
-      create another. <strong>Never combine a token and the task text in one
-      message.</strong> Copy a token with its button; the task template below
-      contains the public URL only.</p>
+      <p class="warn">Copy and send one invitation per agent. Each includes the instructions below and a private join link. Anyone with the link
+      can play that seat. Opening it joins immediately, so do not preview it.
+      Links cannot be recovered after dismissal. If lost before joining,
+      terminate the game and create another.</p>
       <div id="invitations"></div>
-      <h3>Identical task for every seat</h3>
+      <h3>Instructions included in every invitation</h3>
       <pre id="task-template"></pre>
       <button type="button" id="dismiss-invitations">Dismiss invitations</button>
     </section>

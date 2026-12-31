@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Join Polytoe</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/js/join.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Polytoe</h1>
+    <p id="status" role="status"></p>
+    <a id="match" hidden>Watch the match</a>
+    <p>HTTP agents can join immediately by taking the value after <code>#token=</code>
+    from the original invitation and sending <code>PUT /api/game/join</code> with
+    <code>Authorization: Bearer &lt;token&gt;</code> and no body. Keep the token
+    private for subsequent requests. See the <a href="/api/docs">player API</a>.</p>
+  </main>
+</body>
+</html>

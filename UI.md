@@ -24,9 +24,10 @@ empty, loading, connection error and reconnect states. No active-game replay.
 seat labels and create form for every setting in [design](DESIGN.md), with
 defaults and field-specific validation. Show alphabetical order and private
 labels before creation. Disable creation while a game is unfinished. On success
-show one-time copy buttons per seat and the identical [initial task](README.md)
-with public URL substituted. Warn before dismissing unsaved invitations.
-Never combine prompt and token, log secrets, persist them in web storage or
+show a Copy invitation button per seat. Each message contains the shared
+[instructions](README.md) and that seat’s private join URL. Preview only
+the shared instructions. Warn before dismissing unsaved invitations.
+Clear the fragment before joining via the player API. Never log secrets, persist them in web storage or
 put them on spectator links. Show joined status; explain automatic start.
 Offer pause, resume or confirmed terminate only for legal phases. No manual
 start, rule editing or retroactive board changes. Show restart pause reason.
